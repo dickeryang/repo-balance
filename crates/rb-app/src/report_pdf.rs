@@ -28,7 +28,7 @@ use typst::utils::LazyHash;
 use typst::{Library, World};
 use typst_pdf::PdfOptions;
 
-use crate::commands::{category_cn, severity_key};
+use crate::commands::{category_cn, content_skip_note, severity_key};
 use crate::dto::ScanReportDto;
 
 /// 系统中文字体候选（按平台排列，命中第一个存在的文件即用）。
@@ -251,6 +251,14 @@ fn report_to_typst(report: &ScanReportDto, family: &str) -> String {
         },
     ));
 
+    // 内容读取受限时如实标注「未扫描」范围（与 MD / HTML / 前端同口径）。
+    if let Some(note) = content_skip_note(&report.content_skipped) {
+        s.push_str(&format!(
+            "#block(inset: 6pt, fill: luma(245), radius: 3pt)[⚠ {}]\n#v(2mm)\n",
+            breakable(&esc(&note))
+        ));
+    }
+
     // 五维评分表 + 雷达图
     s.push_str("== 五维评分\n\n");
     let dims: Vec<String> = report.radar_points.iter().map(|p| esc(&p.name)).collect();
@@ -305,22 +313,50 @@ fn report_to_typst(report: &ScanReportDto, family: &str) -> String {
     s
 }
 
+/// 雷达图几何口径（mm / pt）。
+///
+/// 标签中心位于「箱体中心 + 半径偏移」，近水平辐条（±18°）距箱体左右边缘只有
+/// `BOX_W/2 - LABEL_R*cos(18°) ≈ 8.3mm`，标签整宽必须 ≤ 16mm 才不越界。
+/// 三道约束：标签半径收紧到 26mm、字号 7pt、名称最长 4 字（含省略号）；
+/// 箱体再开 `clip: true` 兜底，避免不同平台字体度量差异仍溢出数毫米。
+const RADAR_CX: f64 = 33.0; // mm，箱体中心
+const RADAR_CY: f64 = 31.0;
+const RADAR_R: f64 = 22.0; // 数据多边形最大半径
+const RADAR_LABEL_R: f64 = 26.0; // 标签半径（> R 且给标签留出边缘余量）
+const RADAR_BOX_W: f64 = 66.0;
+const RADAR_BOX_H: f64 = 62.0;
+const RADAR_LABEL_FONT_PT: u8 = 7;
+const RADAR_LABEL_MAX_CHARS: usize = 4; // 含末尾省略号
+/// 7pt 下「4 个 CJK 字符 + 空格 + N/A」的保守整宽估计（mm），仅在测试中锁定几何不变式。
+#[cfg(test)]
+const RADAR_LABEL_MAX_W_MM: f64 = 16.0;
+
+/// 维度标签文本：超长名称截为 3 字 + …，防止近水平辐条的标签越出箱体。
+fn radar_label(name: &str, score: Option<u8>) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let shown: String = if chars.len() > RADAR_LABEL_MAX_CHARS {
+        let mut s: String = chars[..RADAR_LABEL_MAX_CHARS - 1].iter().collect();
+        s.push('…');
+        s
+    } else {
+        name.to_owned()
+    };
+    let score = score
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "N/A".to_owned());
+    format!("{} {}", esc(&shown), score)
+}
+
 /// 雷达图的 typst 原生绘制：网格五边形 + 轴线 + 数据多边形 + 维度标签，
 /// 全部为绝对坐标覆盖层（与 HTML 导出的 SVG 同一几何口径，N/A 按 0 绘制并标注）。
 fn radar_typst(points: &[crate::dto::RadarPointDto]) -> String {
-    const CX: f64 = 33.0; // mm，箱体中心
-    const CY: f64 = 31.0;
-    const R: f64 = 22.0; // 数据多边形最大半径
-    const LABEL_R: f64 = 29.0; // 标签半径（箱内）
-    const BOX_W: f64 = 66.0;
-    const BOX_H: f64 = 62.0;
     const PI: f64 = std::f64::consts::PI;
 
     let angle = |i: usize| -> f64 { -PI / 2.0 + (i as f64) * 2.0 * PI / 5.0 };
     // 箱体坐标（原点=左上角），供 polygon 使用
     let vertex = |i: usize, r: f64| -> (f64, f64) {
         let a = angle(i);
-        (CX + r * a.cos(), CY + r * a.sin())
+        (RADAR_CX + r * a.cos(), RADAR_CY + r * a.sin())
     };
     // 相对箱体中心的偏移，供 place(dx, dy) 的标签使用
     let offset = |i: usize, r: f64| -> (f64, f64) {
@@ -336,17 +372,19 @@ fn radar_typst(points: &[crate::dto::RadarPointDto]) -> String {
             .collect()
     };
 
-    let mut s = String::from("== 五维雷达\n\n#align(center)[\n#box(width: 66mm, height: 62mm)[\n");
+    let mut s = format!(
+        "== 五维雷达\n\n#align(center)[\n#box(width: {RADAR_BOX_W}mm, height: {RADAR_BOX_H}mm, clip: true)[\n"
+    );
     // 同心网格（4 档）与轴线
     for ratio in [1.0_f64, 0.75, 0.5, 0.25] {
         s.push_str(&format!(
             "#place(polygon(stroke: 0.4pt + luma(205), fill: none, {}))\n",
-            pts(R * ratio)
+            pts(RADAR_R * ratio)
         ));
     }
     for i in 0..5 {
         let (x1, y1) = vertex(i, 0.0);
-        let (x2, y2) = vertex(i, R);
+        let (x2, y2) = vertex(i, RADAR_R);
         s.push_str(&format!(
             "#place(polygon(stroke: 0.4pt + luma(205), fill: none, ({x1:.2}mm, {y1:.2}mm), ({x2:.2}mm, {y2:.2}mm)))\n"
         ));
@@ -357,7 +395,7 @@ fn radar_typst(points: &[crate::dto::RadarPointDto]) -> String {
             .iter()
             .enumerate()
             .map(|(i, p)| {
-                let r = (p.score.unwrap_or(0) as f64 / 100.0) * R;
+                let r = (p.score.unwrap_or(0) as f64 / 100.0) * RADAR_R;
                 let (x, y) = vertex(i, r);
                 format!("({x:.2}mm, {y:.2}mm), ")
             })
@@ -368,18 +406,13 @@ fn radar_typst(points: &[crate::dto::RadarPointDto]) -> String {
     }
     // 维度标签（名称 + 得分 / N/A）
     for (i, p) in points.iter().enumerate() {
-        let (dx, dy) = offset(i, LABEL_R);
-        let score = p
-            .score
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "N/A".to_owned());
+        let (dx, dy) = offset(i, RADAR_LABEL_R);
+        let label = radar_label(&p.name, p.score);
         s.push_str(&format!(
-            "#place(center + horizon, dx: {dx:.2}mm, dy: {dy:.2}mm, text(size: 8pt, fill: luma(120))[{} {}])\n",
-            esc(&p.name),
-            score
+            "#place(center + horizon, dx: {dx:.2}mm, dy: {dy:.2}mm, text(size: {}pt, fill: luma(120))[{label}])\n",
+            RADAR_LABEL_FONT_PT
         ));
     }
-    let _ = (BOX_W, BOX_H); // 尺寸以字面量写在 box 上，常量仅作口径说明
     s.push_str("]\n]\n\n");
     s
 }
@@ -532,6 +565,7 @@ mod tests {
             engine_version: "test".to_owned(),
             cancelled: false,
             scope_note: Some("最多 500 个提交（CLI --max-commits 500）".to_owned()),
+            content_skipped: Default::default(),
         }
     }
 
@@ -569,6 +603,63 @@ mod tests {
         assert!(src.contains("scope-note = \"最多 500 个提交"), "{src}");
         // 雷达图是原生 polygon，不含 svg 引用
         assert!(!src.contains("image("));
+    }
+
+    #[test]
+    fn 模板_内容跳过统计如实标注() {
+        let mut report = fixture();
+        report.content_skipped = crate::dto::ContentSkipStatsDto {
+            oversized: 2,
+            budget_exhausted: 1,
+            binary: 3,
+            read_error: 0,
+        };
+        let src = report_to_typst(&report, "PingFang SC");
+        assert!(src.contains("内容读取受限"), "{src}");
+        assert!(src.contains("超大文件 2 个"), "{src}");
+    }
+
+    #[test]
+    fn 雷达_标签短名原样长名截断() {
+        assert_eq!(radar_label("结构", Some(90)), "结构 90");
+        assert_eq!(radar_label("分支", None), "分支 N/A");
+        assert_eq!(radar_label("可维护性", Some(85)), "可维护性 85");
+        assert_eq!(radar_label("代码结构健康度", None), "代码结… N/A");
+    }
+
+    #[test]
+    fn 雷达_长名标签限宽且几何不变式成立() {
+        // 标签半径须大于数据多边形半径；近水平辐条（±18°）的标签整宽不得越出箱体。
+        const { assert!(RADAR_LABEL_R > RADAR_R) };
+        let edge_room = RADAR_BOX_W / 2.0 - RADAR_LABEL_R * 18f64.to_radians().cos();
+        assert!(
+            edge_room * 2.0 >= RADAR_LABEL_MAX_W_MM,
+            "标签边缘余量不足: {edge_room}mm"
+        );
+
+        let mut report = fixture();
+        report.radar_points[1].name = "代码结构健康度".to_owned();
+        report.radar_points[1].score = None;
+        let src = report_to_typst(&report, "PingFang SC");
+        assert!(src.contains("代码结… N/A"), "{src}");
+        // 评分表仍保留完整维度名；只有雷达标签需要限宽。
+        let radar = src.split("== 五维雷达").nth(1).expect("应有雷达段");
+        assert!(!radar.contains("代码结构健康度"), "雷达标签未截断: {radar}");
+        assert!(src.contains("clip: true"), "{src}");
+        assert!(src.contains("size: 7pt"), "{src}");
+    }
+
+    #[test]
+    fn pdf_导出_长名标签仍可导出() {
+        let mut report = fixture();
+        report.radar_points[1].name = "代码结构健康度".to_owned();
+        match report_to_pdf(&report) {
+            Ok(bytes) => assert!(bytes.starts_with(b"%PDF")),
+            Err(msg) => {
+                // 仅当环境缺 CJK 字体时允许走到这里（CI 已安装 fonts-noto-cjk）
+                assert!(msg.contains("中文字体"), "意外的错误: {msg}");
+            }
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { useScanStore } from '../stores/scan'
 import { useI18n } from '../i18n'
 import { useFullscreen } from '../composables/useFullscreen'
@@ -11,6 +12,17 @@ import ExportRow from './report/ExportRow.vue'
 const store = useScanStore()
 const { t } = useI18n()
 const { el: radarPanel, isFullscreen, toggle: toggleFullscreen } = useFullscreen()
+
+/** 未参与文本检查的文件告知；旧报告无该字段时静默，不误报为 0。 */
+const skippedNote = computed(() => {
+  const s = store.report?.contentSkipped
+  if (!s || (!s.oversized && !s.budgetExhausted && !s.binary && !s.readError)) return ''
+  return t('report.skipped')
+    .replace('{oversized}', String(s.oversized))
+    .replace('{budget}', String(s.budgetExhausted))
+    .replace('{binary}', String(s.binary))
+    .replace('{error}', String(s.readError))
+})
 </script>
 
 <template>
@@ -43,6 +55,9 @@ const { el: radarPanel, isFullscreen, toggle: toggleFullscreen } = useFullscreen
   <!-- 受限扫描如实标注：避免「没扫到的历史」被误读为「没有问题」 -->
   <div v-if="store.report?.scopeNote" class="scope-note">
     ⚠ {{ store.report.scopeNote }}
+  </div>
+  <div v-if="skippedNote" class="scope-note">
+    ⚠ {{ skippedNote }}
   </div>
   <FindingList />
 </template>

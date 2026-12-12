@@ -214,6 +214,7 @@ const zh: Record<string, string> = {
   'report.dimCount': '条',
   'report.fullscreen': '⛶ 全屏',
   'report.exitFullscreen': '退出全屏',
+  'report.skipped': '内容读取受限：超大文件 {oversized} 个 / 预算耗尽 {budget} 个 / 二进制 {binary} 个 / 读取失败 {error} 个未参与文本检查',
 
   'filter.all': '全部',
   'filter.critical': '严重',
@@ -514,6 +515,7 @@ const en: Record<string, string> = {
   'report.dimCount': '',
   'report.fullscreen': '⛶ Fullscreen',
   'report.exitFullscreen': 'Exit Fullscreen',
+  'report.skipped': 'Limited content reading: {oversized} oversized / {budget} over budget / {binary} binary / {error} unreadable files were not text-scanned',
 
   'filter.all': 'All',
   'filter.critical': 'Critical',

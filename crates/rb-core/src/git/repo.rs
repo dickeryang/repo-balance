@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::model::scale::{ScaleEstimate, ScaleLevel};
 use crate::model::slice_meta::{
-    BlobMeta, BranchMeta, DepFileContent, DepFileKind, DepFileMeta, Ecosystem, FileContent,
-    FileMeta, HistoryFileContent,
+    BlobMeta, BranchMeta, ContentSkip, ContentSkipReason, DepFileContent, DepFileKind, DepFileMeta,
+    Ecosystem, FileContent, FileMeta, HistoryFileContent,
 };
 use crate::model::snapshot::{CommitSummary, RepoSnapshot};
 use crate::{error::RbError, Result};
@@ -218,24 +218,53 @@ impl GitRepo {
         per_file_cap: u64,
         total_budget: u64,
     ) -> Result<Vec<FileContent>> {
+        let mut skipped = Vec::new();
+        self.workdir_file_contents_with_skips(per_file_cap, total_budget, &mut skipped)
+    }
+
+    /// 与 [`Self::workdir_file_contents`] 同口径，另把每个未读到文本的文件
+    /// （含原因）写入 `skipped`，供编排层按忽略规则复筛后在报告中如实标注。
+    pub fn workdir_file_contents_with_skips(
+        &self,
+        per_file_cap: u64,
+        total_budget: u64,
+        skipped: &mut Vec<ContentSkip>,
+    ) -> Result<Vec<FileContent>> {
         let files = self.walk_workdir_files()?;
         let mut spent = 0u64;
         let mut out = Vec::with_capacity(files.len());
         for f in files {
             let mut content = None;
-            if f.size <= per_file_cap && spent < total_budget {
+            let mut skip_reason = None;
+            if f.size > per_file_cap {
+                skip_reason = Some(ContentSkipReason::Oversized);
+            } else if spent >= total_budget {
+                skip_reason = Some(ContentSkipReason::BudgetExhausted);
+            } else {
                 // f.size 取自 lstat（不跟随符号链接，等于链接本身长度），而
                 // std::fs::read 会跟随链接读目标——指向大文件的链接可绕过单
                 // 文件上限把整份目标读进内存。读取前用跟随链接的 metadata 复核。
                 let real_size = std::fs::metadata(&f.abs).map(|m| m.len()).unwrap_or(f.size);
-                if real_size <= per_file_cap {
-                    if let Ok(bytes) = std::fs::read(&f.abs) {
-                        if !is_binary(&bytes) {
+                if real_size > per_file_cap {
+                    skip_reason = Some(ContentSkipReason::Oversized);
+                } else {
+                    match std::fs::read(&f.abs) {
+                        Ok(bytes) if is_binary(&bytes) => {
+                            skip_reason = Some(ContentSkipReason::Binary);
+                        }
+                        Ok(bytes) => {
                             content = Some(String::from_utf8_lossy(&bytes).into_owned());
                             spent += bytes.len() as u64;
                         }
+                        Err(_) => skip_reason = Some(ContentSkipReason::ReadError),
                     }
                 }
+            }
+            if let Some(reason) = skip_reason {
+                skipped.push(ContentSkip {
+                    path: f.rel.clone(),
+                    reason,
+                });
             }
             out.push(FileContent {
                 path: f.rel,
@@ -256,25 +285,55 @@ impl GitRepo {
         per_file_cap: u64,
         total_budget: u64,
     ) -> Result<Vec<DepFileContent>> {
+        let mut skipped = Vec::new();
+        self.dependency_file_contents_with_skips(per_file_cap, total_budget, &mut skipped)
+    }
+
+    /// 与 [`Self::dependency_file_contents`] 同口径，另记录每个未读到文本的
+    /// 依赖文件（含原因），供报告如实标注「未参与漏洞匹配」的范围。
+    pub fn dependency_file_contents_with_skips(
+        &self,
+        per_file_cap: u64,
+        total_budget: u64,
+        skipped: &mut Vec<ContentSkip>,
+    ) -> Result<Vec<DepFileContent>> {
         let workdir = self.workdir_path()?;
         let mut spent = 0u64;
         let mut out = Vec::new();
         for d in self.dependency_files()? {
             // 仅被 git 跟踪但工作区缺失的文件读不到内容，不产出条目。
             if !d.in_workdir {
+                skipped.push(ContentSkip {
+                    path: d.path.clone(),
+                    reason: ContentSkipReason::ReadError,
+                });
                 continue;
             }
             let abs = workdir.join(&d.path);
             let mut content = None;
-            if let Ok(meta) = std::fs::metadata(&abs) {
-                if meta.len() <= per_file_cap && spent < total_budget {
-                    if let Ok(bytes) = std::fs::read(&abs) {
-                        if !is_binary(&bytes) {
-                            content = Some(String::from_utf8_lossy(&bytes).into_owned());
-                            spent += bytes.len() as u64;
-                        }
+            let mut skip_reason = match std::fs::metadata(&abs) {
+                Ok(meta) if meta.len() > per_file_cap => Some(ContentSkipReason::Oversized),
+                Err(_) => Some(ContentSkipReason::ReadError),
+                Ok(_) if spent >= total_budget => Some(ContentSkipReason::BudgetExhausted),
+                Ok(_) => None,
+            };
+            if skip_reason.is_none() {
+                match std::fs::read(&abs) {
+                    Ok(bytes) if is_binary(&bytes) => {
+                        skip_reason = Some(ContentSkipReason::Binary);
                     }
+                    Ok(bytes) => {
+                        content = Some(String::from_utf8_lossy(&bytes).into_owned());
+                        spent += bytes.len() as u64;
+                    }
+                    Err(_) => skip_reason = Some(ContentSkipReason::ReadError),
                 }
+            }
+            if let Some(reason) = skip_reason {
+                skipped.push(ContentSkip {
+                    path: d.path.clone(),
+                    reason,
+                });
             }
             out.push(DepFileContent {
                 path: d.path,
@@ -524,6 +583,29 @@ impl GitRepo {
         on_progress: Option<&dyn Fn(usize, usize)>,
         limit: &HistoryLimit,
     ) -> Result<Vec<HistoryFileContent>> {
+        let mut skipped = Vec::new();
+        self.history_file_contents_with_skips(
+            batch_size,
+            per_file_cap,
+            total_budget,
+            cancel_flag,
+            on_progress,
+            limit,
+            &mut skipped,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn history_file_contents_with_skips(
+        &self,
+        batch_size: usize,
+        per_file_cap: u64,
+        total_budget: u64,
+        cancel_flag: Option<&AtomicBool>,
+        on_progress: Option<&dyn Fn(usize, usize)>,
+        limit: &HistoryLimit,
+        skipped: &mut Vec<ContentSkip>,
+    ) -> Result<Vec<HistoryFileContent>> {
         let workdir = self.workdir_path()?;
         let commit_oids = self.limited_commit_oids(limit)?;
         let total_commits = commit_oids.len();
@@ -552,6 +634,7 @@ impl GitRepo {
                 &mut seen,
                 &mut out,
                 &mut spent,
+                skipped,
                 per_file_cap,
                 total_budget,
             );
@@ -781,6 +864,7 @@ fn process_batch_with_content(
     seen: &mut HashSet<(String, String)>,
     out: &mut Vec<HistoryFileContent>,
     spent: &mut u64,
+    skipped: &mut Vec<ContentSkip>,
     per_file_cap: u64,
     total_budget: u64,
 ) {
@@ -810,6 +894,7 @@ fn process_batch_with_content(
             seen,
             out,
             spent,
+            skipped,
             per_file_cap,
             total_budget,
         );
@@ -827,6 +912,7 @@ fn collect_tree_blobs_with_content(
     seen: &mut HashSet<(String, String)>,
     out: &mut Vec<HistoryFileContent>,
     spent: &mut u64,
+    skipped: &mut Vec<ContentSkip>,
     per_file_cap: u64,
     total_budget: u64,
 ) {
@@ -853,6 +939,7 @@ fn collect_tree_blobs_with_content(
                 seen,
                 out,
                 spent,
+                skipped,
                 per_file_cap,
                 total_budget,
             ),
@@ -866,15 +953,31 @@ fn collect_tree_blobs_with_content(
                     .map(|b| b.size() as u64)
                     .unwrap_or(0);
                 let mut content = None;
-                if size <= per_file_cap && *spent < total_budget {
-                    if let Ok(blob) = repo.find_blob(entry.id()) {
-                        let bytes = blob.content();
-                        if !is_binary(bytes) {
-                            let text = String::from_utf8_lossy(bytes).into_owned();
-                            *spent += bytes.len() as u64;
-                            content = Some(text);
+                let mut skip_reason = if size > per_file_cap {
+                    Some(ContentSkipReason::Oversized)
+                } else if *spent >= total_budget {
+                    Some(ContentSkipReason::BudgetExhausted)
+                } else {
+                    None
+                };
+                if skip_reason.is_none() {
+                    match repo.find_blob(entry.id()) {
+                        Ok(blob) if is_binary(blob.content()) => {
+                            skip_reason = Some(ContentSkipReason::Binary);
                         }
+                        Ok(blob) => {
+                            let bytes = blob.content();
+                            content = Some(String::from_utf8_lossy(bytes).into_owned());
+                            *spent += bytes.len() as u64;
+                        }
+                        Err(_) => skip_reason = Some(ContentSkipReason::ReadError),
                     }
+                }
+                if let Some(reason) = skip_reason {
+                    skipped.push(ContentSkip {
+                        path: key.0.clone(),
+                        reason,
+                    });
                 }
                 seen.insert(key.clone());
                 out.push(HistoryFileContent {
@@ -1088,6 +1191,7 @@ fn collect_dep_manifests(files: &[String]) -> Vec<String> {
 mod tests {
     use super::{scale_level_of, suggested_limits, GitRepo, HistoryLimit};
     use crate::model::scale::ScaleLevel;
+    use crate::model::slice_meta::ContentSkipReason;
     use crate::testutil::TestRepo;
 
     /// ⑪ 工作区采集：覆盖 tracked 与未跟踪文件，路径正斜杠。
@@ -1206,7 +1310,10 @@ mod tests {
         t.commit(&[("blob.bin", &bin)], "add binary");
         t.commit(&[("big.txt", &[b'x'; 64])], "add big");
         let git = GitRepo::open(t.path()).unwrap();
-        let files = git.workdir_file_contents(32, 1_048_576).unwrap();
+        let mut skipped = Vec::new();
+        let files = git
+            .workdir_file_contents_with_skips(32, 1_048_576, &mut skipped)
+            .unwrap();
         let by_path =
             |name: &str| -> FileContent { files.iter().find(|f| f.path == name).cloned().unwrap() };
         assert_eq!(by_path("text.txt").content.as_deref(), Some("hello"));
@@ -1214,6 +1321,10 @@ mod tests {
         assert_eq!(by_path("blob.bin").size, 32, "二进制文件 size 仍记录");
         assert_eq!(by_path("big.txt").content, None, "超单文件上限不读取内容");
         assert_eq!(by_path("big.txt").size, 64, "超限文件 size 仍记录");
+        // 跳过必须带原因，杜绝「未扫描」静默
+        let reason = |name: &str| skipped.iter().find(|s| s.path == name).map(|s| s.reason);
+        assert_eq!(reason("blob.bin"), Some(ContentSkipReason::Binary));
+        assert_eq!(reason("big.txt"), Some(ContentSkipReason::Oversized));
     }
 
     /// 工作区内容采集：全仓总预算耗尽后后续文件 content 为 None（预算保护）。
@@ -1223,7 +1334,10 @@ mod tests {
         t.commit(&[("a.txt", &[b'a'; 16])], "c1");
         t.commit(&[("b.txt", &[b'b'; 16])], "c2");
         let git = GitRepo::open(t.path()).unwrap();
-        let files = git.workdir_file_contents(1024, 16).unwrap();
+        let mut skipped = Vec::new();
+        let files = git
+            .workdir_file_contents_with_skips(1024, 16, &mut skipped)
+            .unwrap();
         let read = files.iter().filter(|f| f.content.is_some()).count();
         assert!(read <= 2, "预算内最多读满即止");
         let total_read: usize = files
@@ -1231,6 +1345,12 @@ mod tests {
             .filter_map(|f| f.content.as_ref().map(|c| c.len()))
             .sum();
         assert!(total_read <= 16, "累计读取不得超过总预算");
+        assert!(
+            skipped
+                .iter()
+                .any(|s| s.reason == ContentSkipReason::BudgetExhausted),
+            "预算耗尽必须产出带原因的跳过记录"
+        );
     }
 
     /// 依赖文件采集：识别生态与角色；git 跟踪状态与工作区存在性分开标记；

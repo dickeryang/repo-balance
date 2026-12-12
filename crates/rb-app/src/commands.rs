@@ -8,6 +8,7 @@
 //! 或纯函数中（便于单测），命令层只做「取参数 → 调内核 → 回结果」。
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
@@ -151,7 +152,7 @@ pub async fn start_scan(
     state: State<'_, ScanState>,
     path: String,
     config: Option<crate::dto::ScanConfigDto>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let path_buf = PathBuf::from(&path);
     rb_core::git::GitRepo::open(&path_buf).map_err(map_error)?;
     launch_scan(app, state, ScanSource::Local(path_buf), config).await
@@ -168,7 +169,7 @@ pub async fn start_remote_scan(
     url: String,
     depth: Option<i32>,
     config: Option<crate::dto::ScanConfigDto>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let url = url.trim().to_owned();
     if url.is_empty() {
         return Err("仓库 URL 不能为空".to_owned());
@@ -192,7 +193,7 @@ async fn launch_scan(
     state: State<'_, ScanState>,
     source: ScanSource,
     config: Option<crate::dto::ScanConfigDto>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let cfg = config.unwrap_or_default();
     // 自定义规则：先整体校验编译再启动扫描。GUI 侧已做同样校验，这里是兜底；
     // 规则是用户显式配置，非法就快速失败，绝不静默降级成「规则已生效」的假象。
@@ -203,14 +204,12 @@ async fn launch_scan(
         rules::compile_rules(&rules).map_err(|e| e.to_string())?
     };
 
-    // CAS 领取扫描权：复位取消标志并原子置位 scanning，拒绝并发扫描。
-    if !state.begin_scan() {
-        return Err("已有扫描正在进行，请先等待完成或取消".to_owned());
-    }
+    // 领取扫描权：拿到本代代际号与专属取消标志，拒绝并发扫描。
+    // 代际号回传给前端，后续取消必须带上它，避免旧代取消误伤下一轮。
+    let (generation, cancel_flag) = state.begin_scan()?;
 
     let app_handle = app.clone();
-    let cancel_flag = state.cancel_flag();
-    let cancel_flag_arc = cancel_flag.clone();
+    let cancel_flag_arc = Arc::clone(&cancel_flag);
     // 受限扫描的范围说明随报告一起推送，前端与导出据此如实标注。
     let scope_note = scope_note_of(&cfg);
 
@@ -286,8 +285,9 @@ async fn launch_scan(
         .await;
 
         let state = app_handle.state::<ScanState>();
-        let was_cancelled = state.is_cancelled();
-        state.set_scanning(false);
+        // 收尾与取消同属本代：finish_scan 只在代际匹配时清理，并把本轮的
+        // 取消结论读出来，不污染可能已经开始的新一轮。
+        let was_cancelled = state.finish_scan(generation);
 
         match result {
             Ok(Ok(report)) => {
@@ -308,7 +308,7 @@ async fn launch_scan(
             }
         }
     });
-    Ok(())
+    Ok(generation)
 }
 
 /// 载入离线漏洞库索引（应用数据目录下 `vuln-index.jsonl`）。
@@ -728,17 +728,15 @@ fn custom_rules_json(rules: &[CustomRuleDto]) -> Result<String, String> {
     serde_json::to_string_pretty(rules).map_err(|e| e.to_string())
 }
 
-/// 取消扫描（设置 AtomicBool 取消标志）。
+/// 取消指定代际的扫描（置位该代专属的 AtomicBool 取消标志）。
 ///
-/// engine::scan 编排层轮询该标志，检测到后中止扫描，
-/// 已完成部分作为部分报告经 scan-done 事件推送（cancelled=true）。
+/// 代际号来自 start_scan / start_remote_scan 的返回值。校验代际与置位在
+/// ScanState 的同一临界区内完成：上一轮迟到的取消不会落到新一轮。
+/// engine::scan 在批次边界轮询标志，中止后已采集部分经 scan-done 推送
+/// （cancelled=true）。
 #[tauri::command]
-pub fn cancel_scan(state: State<'_, ScanState>) -> Result<(), String> {
-    if !state.is_scanning() {
-        return Err("当前没有进行中的扫描".to_owned());
-    }
-    state.set_cancelled();
-    Ok(())
+pub fn cancel_scan(state: State<'_, ScanState>, generation: u64) -> Result<(), String> {
+    state.cancel_scan(generation)
 }
 
 /// 导出报告（Rust 侧写盘，evidence 保持掩码）。
@@ -799,6 +797,9 @@ fn report_to_markdown(report: &ScanReportDto) -> String {
     if let Some(scope) = &report.scope_note {
         md.push_str(&format!("**⚠ {scope}**\n\n"));
     }
+    if let Some(note) = content_skip_note(&report.content_skipped) {
+        md.push_str(&format!("**⚠ {note}**\n\n"));
+    }
 
     md.push_str("## 五维评分\n\n");
     for point in &report.radar_points {
@@ -828,6 +829,23 @@ fn report_to_markdown(report: &ScanReportDto) -> String {
         }
     }
     md
+}
+
+/// 内容读取跳过的人类可读告知；没有跳过时返回 `None`（报告不出现噪音）。
+///
+/// 四格式导出与前端共用同一文案口径，避免「未扫描」在不同导出里说法不一。
+pub(crate) fn content_skip_note(stats: &crate::dto::ContentSkipStatsDto) -> Option<String> {
+    if stats.oversized == 0
+        && stats.budget_exhausted == 0
+        && stats.binary == 0
+        && stats.read_error == 0
+    {
+        return None;
+    }
+    Some(format!(
+        "内容读取受限：超大文件 {} 个 / 预算耗尽 {} 个 / 二进制 {} 个 / 读取失败 {} 个未参与文本检查",
+        stats.oversized, stats.budget_exhausted, stats.binary, stats.read_error
+    ))
 }
 
 /// 严重程度的中文文案（与前端展示口径一致）。
@@ -1084,7 +1102,7 @@ footer {{ color:#8b95ab; font-size:12px; text-align:center; margin-top:32px; }}
 <div class="container">
 <h1>仓衡 · Git 仓库健康度体检报告</h1>
 <div class="meta">仓库：{} · 引擎版本 {} · 扫描时间 {} · 耗时 {}ms{}</div>
-{}
+{}{}
 <div class="report-head">
 <div class="score-card">
 <div class="score-big {}">{}</div>
@@ -1116,6 +1134,9 @@ footer {{ color:#8b95ab; font-size:12px; text-align:center; margin-top:32px; }}
             .scope_note
             .as_deref()
             .map(|s| format!("<div class=\"scope-note\">⚠ {}</div>", html_escape(s)))
+            .unwrap_or_default(),
+        content_skip_note(&report.content_skipped)
+            .map(|s| format!("<div class=\"scope-note\">⚠ {}</div>", html_escape(&s)))
             .unwrap_or_default(),
         total_class,
         total_text,
@@ -1301,6 +1322,7 @@ mod tests {
             started_at: 1,
             duration_ms: 2,
             checker_timings: Vec::new(),
+            content_skipped: Default::default(),
             engine_version: "0.1.0".into(),
         });
         report.scope_note = scope_note_of(&ScanConfigDto {
@@ -1313,6 +1335,41 @@ mod tests {
         assert!(md.contains("未参与本次结论"), "{md}");
         // 与 HTML / PDF 同口径：Markdown 也携带生成时间（归档可追溯）
         assert!(md.contains("**生成时间**: "), "{md}");
+    }
+
+    #[test]
+    fn 导出_md与html_如实标注内容跳过() {
+        use crate::dto::ContentSkipStatsDto;
+        let mut report = crate::dto::ScanReportDto::from(rb_core::model::report::ScanReport {
+            repo_path: "/tmp/demo".into(),
+            findings: Vec::new(),
+            scores: rb_core::model::report::Scores {
+                structure: Some(100),
+                history: None,
+                branches: None,
+                deps: None,
+                security: None,
+            },
+            started_at: 1,
+            duration_ms: 2,
+            checker_timings: Vec::new(),
+            content_skipped: Default::default(),
+            engine_version: "0.1.0".into(),
+        });
+        report.content_skipped = ContentSkipStatsDto {
+            oversized: 2,
+            budget_exhausted: 1,
+            binary: 3,
+            read_error: 0,
+        };
+        let md = super::report_to_markdown(&report);
+        assert!(md.contains("内容读取受限"), "{md}");
+        assert!(md.contains("超大文件 2 个"), "{md}");
+        assert!(md.contains("预算耗尽 1 个"), "{md}");
+
+        let html = super::report_to_html(&report);
+        assert!(html.contains("内容读取受限"), "{html}");
+        assert!(html.contains("超大文件 2 个"), "{html}");
     }
 
     /// HTML 导出总分与界面 / PDF 同口径：全 N/A 显示 N/A（中性灰样式）而非 0，
@@ -1332,6 +1389,7 @@ mod tests {
             started_at: 1,
             duration_ms: 2,
             checker_timings: Vec::new(),
+            content_skipped: Default::default(),
             engine_version: "0.1.0".into(),
         });
         let html = super::report_to_html(&all_na);
@@ -1352,6 +1410,7 @@ mod tests {
             started_at: 1,
             duration_ms: 2,
             checker_timings: Vec::new(),
+            content_skipped: Default::default(),
             engine_version: "0.1.0".into(),
         });
         let html = super::report_to_html(&half);
@@ -1375,6 +1434,7 @@ mod tests {
             started_at: 1,
             duration_ms: 2,
             checker_timings: Vec::new(),
+            content_skipped: Default::default(),
             engine_version: "0.1.0".into(),
         });
         report.scope_note = scope_note_of(&ScanConfigDto {
@@ -1403,6 +1463,7 @@ mod tests {
             started_at: 1,
             duration_ms: 2,
             checker_timings: Vec::new(),
+            content_skipped: Default::default(),
             engine_version: "0.1.0".into(),
         });
 

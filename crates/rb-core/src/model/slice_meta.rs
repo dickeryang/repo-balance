@@ -1,6 +1,87 @@
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::model::snapshot::CommitSummary;
+
+/// 内容切片中某个文件未被读取文本的原因。
+///
+/// 报告据此如实标注「未扫描」范围，而不是把 `content = None` 当成扫描通过。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentSkipReason {
+    /// 单文件超过内容读取上限。
+    Oversized,
+    /// 全仓内容预算耗尽，后续文件不再读取。
+    BudgetExhausted,
+    /// 探测为二进制（前 8 KiB 含 NUL），不做文本检查。
+    Binary,
+    /// 读取失败（权限 / 文件消失 / blob 缺失）。
+    ReadError,
+}
+
+/// 一条内容读取跳过记录；保留路径以便编排层按忽略规则复筛后再计数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentSkip {
+    /// 相对仓库根的路径。
+    pub path: String,
+    /// 跳过原因。
+    pub reason: ContentSkipReason,
+}
+
+/// 内容读取跳过统计（分原因），随报告透传到四格式导出与界面。
+///
+/// 所有字段 `#[serde(default)]`：旧持久化报告 / 旧前端报告缺字段时按 0 处理。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentSkipStats {
+    #[serde(default)]
+    pub oversized: usize,
+    #[serde(default)]
+    pub budget_exhausted: usize,
+    #[serde(default)]
+    pub binary: usize,
+    #[serde(default)]
+    pub read_error: usize,
+}
+
+impl ContentSkipStats {
+    /// 累加一条跳过记录的原因。
+    pub fn add(&mut self, reason: ContentSkipReason) {
+        match reason {
+            ContentSkipReason::Oversized => self.oversized += 1,
+            ContentSkipReason::BudgetExhausted => self.budget_exhausted += 1,
+            ContentSkipReason::Binary => self.binary += 1,
+            ContentSkipReason::ReadError => self.read_error += 1,
+        }
+    }
+
+    /// 按忽略规则复筛后的条目整体累加。
+    pub fn extend(&mut self, skips: &[ContentSkip]) {
+        for s in skips {
+            self.add(s.reason);
+        }
+    }
+
+    /// 按路径去重后累加：同一文件可能同时出现在多个内容切片（例如锁定文件
+    /// 既属于工作区内容也属于依赖内容），报告只应计一次。
+    pub fn extend_unique(&mut self, skips: &[ContentSkip], seen: &mut HashSet<String>) {
+        for s in skips {
+            if seen.insert(s.path.clone()) {
+                self.add(s.reason);
+            }
+        }
+    }
+
+    /// 跳过总数。
+    pub fn total(&self) -> usize {
+        self.oversized + self.budget_exhausted + self.binary + self.read_error
+    }
+
+    /// 是否没有任何跳过。
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
+}
 
 /// 工作区文件元数据：路径 + 字节大小（不含内容字节）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

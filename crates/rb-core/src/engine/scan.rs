@@ -8,6 +8,7 @@ use crate::git::{GitRepo, HistoryLimit};
 use crate::ignore::IgnoreRule;
 use crate::model::finding::{Category, Finding, Severity};
 use crate::model::report::{CheckerTiming, ScanReport, Scores};
+use crate::model::slice_meta::ContentSkipStats;
 use crate::Result;
 
 /// 历史对象遍历的默认批次大小。
@@ -119,13 +120,30 @@ pub fn scan_with_progress(
     let plans: Vec<_> = registry.list().iter().map(|c| c.plan(&ctx)).collect();
     let merged = merge_plans(&plans);
 
+    // 内容读取跳过统计（分原因）：与文件一样按忽略规则复筛后再计数，
+    // 避免把用户已忽略的路径算进「未扫描」。
+    let mut content_skipped = ContentSkipStats::default();
+    let mut counted_skip_paths: HashSet<String> = HashSet::new();
+
     // 定点采集：按合并后的计划逐切片落地，未声明的切片保持未就绪。
     for slice in merged.slices() {
         match slice {
             DataSlice::FileContents { pattern } => {
                 report_progress("workdir", 0, 0);
-                let files = repo
-                    .workdir_file_contents(FILE_CONTENT_PER_FILE_CAP, FILE_CONTENT_TOTAL_BUDGET)?;
+                let mut skipped = Vec::new();
+                let files = repo.workdir_file_contents_with_skips(
+                    FILE_CONTENT_PER_FILE_CAP,
+                    FILE_CONTENT_TOTAL_BUDGET,
+                    &mut skipped,
+                )?;
+                let kept: Vec<_> = skipped
+                    .into_iter()
+                    .filter(|s| {
+                        !ignore.is_ignored(&s.path)
+                            && crate::glob::matches_pattern(pattern, &s.path)
+                    })
+                    .collect();
+                content_skipped.extend_unique(&kept, &mut counted_skip_paths);
                 let files: Vec<_> = files
                     .into_iter()
                     .filter(|f| {
@@ -182,14 +200,21 @@ pub fn scan_with_progress(
                     max_commits: config.max_commits,
                     since: config.history_since,
                 };
-                let files = repo.history_file_contents(
+                let mut skipped = Vec::new();
+                let files = repo.history_file_contents_with_skips(
                     DEFAULT_BATCH_SIZE,
                     HISTORY_FILE_CONTENT_PER_FILE_CAP,
                     HISTORY_FILE_CONTENT_TOTAL_BUDGET,
                     cancel_flag,
                     history_cb.as_ref().map(|c| c as &dyn Fn(usize, usize)),
                     &limit,
+                    &mut skipped,
                 )?;
+                let kept: Vec<_> = skipped
+                    .into_iter()
+                    .filter(|s| !ignore.is_ignored(&s.path))
+                    .collect();
+                content_skipped.extend_unique(&kept, &mut counted_skip_paths);
                 let files: Vec<_> = files
                     .into_iter()
                     .filter(|f| !ignore.is_ignored(&f.path))
@@ -201,8 +226,17 @@ pub fn scan_with_progress(
                 ctx.insert_slice(slice.clone(), SliceData::BranchGraph(branches));
             }
             DataSlice::DependencyFileContents => {
-                let files =
-                    repo.dependency_file_contents(DEP_FILE_PER_FILE_CAP, DEP_FILE_TOTAL_BUDGET)?;
+                let mut skipped = Vec::new();
+                let files = repo.dependency_file_contents_with_skips(
+                    DEP_FILE_PER_FILE_CAP,
+                    DEP_FILE_TOTAL_BUDGET,
+                    &mut skipped,
+                )?;
+                let kept: Vec<_> = skipped
+                    .into_iter()
+                    .filter(|s| !ignore.is_ignored(&s.path))
+                    .collect();
+                content_skipped.extend_unique(&kept, &mut counted_skip_paths);
                 let files: Vec<_> = files
                     .into_iter()
                     .filter(|f| !ignore.is_ignored(&f.path))
@@ -272,6 +306,7 @@ pub fn scan_with_progress(
         started_at,
         duration_ms: start.elapsed().as_millis() as u64,
         checker_timings,
+        content_skipped,
         engine_version: env!("CARGO_PKG_VERSION").to_owned(),
     };
     report_progress("done", 1, 1);

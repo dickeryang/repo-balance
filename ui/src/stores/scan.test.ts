@@ -89,6 +89,7 @@ function makeReport(
     scores?: (number | null)[]
     findings?: Finding[]
     cancelled?: boolean
+    contentSkipped?: { oversized: number; budgetExhausted: number; binary: number; readError: number }
   } = {},
 ): ScanReport {
   const scores = options.scores ?? [100, 100, 100, 100, 100]
@@ -113,6 +114,12 @@ function makeReport(
     engineVersion: '0.1.0',
     cancelled: options.cancelled ?? false,
     scopeNote: null,
+    contentSkipped: options.contentSkipped ?? {
+      oversized: 0,
+      budgetExhausted: 0,
+      binary: 0,
+      readError: 0,
+    },
   }
 }
 
@@ -143,6 +150,8 @@ type Round =
 
 let rounds: Round[] = []
 let startedPaths: string[] = []
+/** 后端代际号的测试替身：每次 startScan 返回递增号。 */
+let nextGeneration = 1
 
 /** 设置 `ipc.startScan` 的每轮结果（按调用顺序消费）。 */
 function primeRounds(next: Round[]) {
@@ -155,6 +164,7 @@ let beforeRound: ((path: string) => void) | null = null
 function installStartScanMock() {
   (ipc.startScan as Mock).mockImplementation(async (path: string) => {
     startedPaths.push(path)
+    const generation = nextGeneration++
     beforeRound?.(path)
     const round = rounds.shift()
     if (!round) throw new Error(`未预置 ${path} 的扫描结果`)
@@ -166,6 +176,7 @@ function installStartScanMock() {
       scanHandlers.done?.(round.report)
     }
     // hang：不推送事件，等待 resetToConnect / 取消把它收尾
+    return generation
   })
 }
 
@@ -173,6 +184,7 @@ beforeEach(() => {
   localStorage.clear()
   rounds = []
   startedPaths = []
+  nextGeneration = 1
   beforeRound = null
   scanHandlers.done = null
   scanHandlers.error = null
@@ -269,6 +281,25 @@ describe('历史纯函数', () => {
     expect(parseHistory(null)).toEqual([])
     expect(parseHistory('oops')).toEqual([])
     expect(parseHistory('{"a":1}')).toEqual([])
+  })
+
+  it('parseHistory_保留内容跳过统计_旧报告缺字段仍可载入', () => {
+    const entry = makeEntry('skip', 1)
+    entry.report.contentSkipped = {
+      oversized: 2,
+      budgetExhausted: 1,
+      binary: 3,
+      readError: 0,
+    }
+    const parsed = parseHistory(JSON.stringify([entry]))
+    expect(parsed[0].report.contentSkipped?.oversized).toBe(2)
+
+    // 0.5.0 之前的历史条目没有该字段，按可选字段处理，不被形状守卫误杀。
+    const legacy = JSON.parse(JSON.stringify(entry))
+    delete legacy.report.contentSkipped
+    const back = parseHistory(JSON.stringify([legacy]))
+    expect(back.length).toBe(1)
+    expect(back[0].report.contentSkipped).toBeUndefined()
   })
 
   it('parseHistory_结构不兼容的条目被跳过不崩溃', () => {
@@ -649,6 +680,24 @@ describe('扫描防重入', () => {
     await store.startRemoteScan('https://example.com/u/r.git')
     expect(ipc.startRemoteScan).not.toHaveBeenCalled()
     expect(store.remoteUrl).toBeNull()
+  })
+})
+
+describe('代际取消', () => {
+  it('取消带上本轮代际号_重置后旧代际失效', async () => {
+    primeRounds([{ kind: 'hang' }])
+    const store = await freshStore()
+
+    void store.startScan('/repos/a')
+    // 等 IPC 返回代际号（真实链路也是异步回传）
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await store.cancelScan()
+    expect(ipc.cancelScan).toHaveBeenCalledWith(1)
+
+    store.resetToConnect()
+    await store.cancelScan()
+    // 重置后代际号清空：不会被旧代取消命中新一轮
+    expect(ipc.cancelScan).toHaveBeenLastCalledWith(0)
   })
 })
 

@@ -89,11 +89,40 @@ mod tests {
             started_at: 1,
             duration_ms: 2,
             checker_timings: Vec::new(),
+            content_skipped: Default::default(),
             engine_version: "0.1.0".into(),
         };
         let json = serde_json::to_string(&r).unwrap();
         let back: ScanReport = serde_json::from_str(&json).unwrap();
         assert_eq!(serde_json::to_string(&back).unwrap(), json);
+    }
+
+    #[test]
+    fn content_skip_stats_按原因累加且旧json缺省() {
+        use super::slice_meta::{ContentSkip, ContentSkipReason, ContentSkipStats};
+        let mut stats = ContentSkipStats::default();
+        let skips = vec![
+            ContentSkip {
+                path: "a.bin".into(),
+                reason: ContentSkipReason::Oversized,
+            },
+            ContentSkip {
+                path: "b.bin".into(),
+                reason: ContentSkipReason::Binary,
+            },
+        ];
+        stats.extend(&skips);
+        stats.add(ContentSkipReason::ReadError);
+        assert_eq!(stats.oversized, 1);
+        assert_eq!(stats.binary, 1);
+        assert_eq!(stats.read_error, 1);
+        assert_eq!(stats.total(), 3);
+        assert!(!stats.is_empty());
+
+        let back: ContentSkipStats = serde_json::from_str("{}").unwrap();
+        assert!(back.is_empty(), "旧报告缺字段应按 0 处理");
+        let json = serde_json::to_string(&stats).unwrap();
+        assert!(json.contains("read_error"), "{json}");
     }
 
     /// Scores.total() 只平均已覆盖维度；未覆盖维度不参与、不拖低总分。

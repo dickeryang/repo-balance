@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::model::finding::Finding;
+use crate::model::slice_meta::ContentSkipStats;
 
 /// 五维评分（各 0-100，越高越健康；`None` = 该维度无检查器覆盖，显示 N/A）。
 ///
@@ -109,6 +110,9 @@ pub struct ScanReport {
     pub duration_ms: u64,
     /// 各检查器 `check` 阶段执行耗时（按注册顺序）。
     pub checker_timings: Vec<CheckerTiming>,
+    /// 因内容读取上限 / 二进制 / 读取失败而未参与文本检查的文件（分原因）。
+    #[serde(default)]
+    pub content_skipped: ContentSkipStats,
     /// 引擎版本。
     pub engine_version: String,
 }

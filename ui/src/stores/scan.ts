@@ -136,6 +136,9 @@ export const useScanStore = defineStore('scan', () => {
   // 扫描代际号：每次开启新扫描自增；事件回调按注册时捕获的代际过滤，
   // 迟到的陈旧事件（上一轮扫描的 scan-done 等）直接丢弃。
   let scanToken = 0
+  // 后端代际号：由 startScan / startRemoteScan 返回，取消时回传做 CAS 校验，
+  // 与前端 scanToken 配合形成双层防护（旧代取消不得落到批量衔接的下一轮）。
+  let activeGeneration: number | null = null
   // 当前扫描的事件监听注销器：startScan 时注册，结束/重置时注销。
   let unlisteners: Promise<UnlistenFn>[] = []
 
@@ -449,7 +452,8 @@ export const useScanStore = defineStore('scan', () => {
     const token = ++scanToken
     listenScanEvents(token)
     try {
-      await ipc.startScan(path, scanConfig.value)
+      const generation = await ipc.startScan(path, scanConfig.value)
+      if (token === scanToken) activeGeneration = generation
     } catch (e) {
       if (token !== scanToken) return
       unlistenScanEvents()
@@ -478,7 +482,8 @@ export const useScanStore = defineStore('scan', () => {
     listenScanEvents(token)
     setCurrentView(2)
     try {
-      await ipc.startRemoteScan(url, 1, scanConfig.value)
+      const generation = await ipc.startRemoteScan(url, 1, scanConfig.value)
+      if (token === scanToken) activeGeneration = generation
     } catch (e) {
       if (token !== scanToken) return
       unlistenScanEvents()
@@ -490,7 +495,9 @@ export const useScanStore = defineStore('scan', () => {
 
   async function cancelScan() {
     try {
-      await ipc.cancelScan()
+      // 带上领取扫描权时拿到的代际号：旧代 / 无扫描会被后端拒绝，
+      // 不会在批量衔接的瞬间误取消下一轮。
+      await ipc.cancelScan(activeGeneration ?? 0)
       isCancelled.value = true
     } catch (e) {
       console.error('取消扫描失败:', e)
@@ -566,12 +573,17 @@ export const useScanStore = defineStore('scan', () => {
         batchSettle = resolve
         const token = ++scanToken
         listenScanEvents(token)
-        ipc.startScan(item.path, scanConfig.value).catch((e) => {
-          if (token !== scanToken) return
-          unlistenScanEvents()
-          isScanning.value = false
-          resolve({ report: null, error: String(e) })
-        })
+        ipc
+          .startScan(item.path, scanConfig.value)
+          .then((gen) => {
+            if (token === scanToken) activeGeneration = gen
+          })
+          .catch((e) => {
+            if (token !== scanToken) return
+            unlistenScanEvents()
+            isScanning.value = false
+            resolve({ report: null, error: String(e) })
+          })
       })
       batchSettle = null
       item.durationMs = Date.now() - startedAt
@@ -681,6 +693,7 @@ export const useScanStore = defineStore('scan', () => {
       batchCancelled.value = true
     }
     scanToken++ // 使任何在途扫描的迟到事件全部失效
+    activeGeneration = null // 代际号随之失效，迟到取消不得再命中任何一轮
     repoInfoToken++ // 在途的快照请求同样失效，回填被清空的状态没有意义
     unlistenScanEvents()
     currentView.value = 1

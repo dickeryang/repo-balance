@@ -57,13 +57,13 @@
 ### 关键缺口
 
 1. 漏洞库索引仍需手工生成：脚本已备且设置页已有 **GUI 导入入口**，但未随安装包分发，也不做联网自动更新（体检链路保持零网络）。
-2. 包管理器清单只到「生成 + 附到 Release」：推送到 brew tap / Scoop bucket / winget-pkgs 需要各自仓库与凭证，由维护者按 [`distribution.md`](distribution.md) 提 PR；未做 macOS 公证与 Windows 代码签名。
+2. 包管理器清单只到「生成 + 附到 Release」：推送到 brew tap / Scoop bucket / winget-pkgs 需要各自仓库与凭证，由维护者按 [`distribution.md`](distribution.md) 提 PR。macOS 公证 / Windows 代码签名证书用户明确暂不考虑（2026-12-12），不列为当前缺口。
 
 ---
 
 ## 一、短期（0~2 个月）
 
-**阶段目标：修复「四维假满分」诚信问题，通过 GitCode G-Star 认证。**
+**阶段目标：修复「四维假满分」诚信问题。**（G-Star 已进入孵化，认证结果不作为本阶段验收阻塞项。）
 
 ### Sprint 1 · v0.2.0（第 1~3 周）
 
@@ -87,9 +87,9 @@
   - README 顶部加 AtomGit G-Star / Star / Fork / Download 官方徽章（硬性要求：项目内有 AtomGit 露出）；
   - README 增加「托管与同步」章节，写明国内 AtomGit 官方托管地址与双端同步约定；
   - `docs/AtomGit-logo.svg`（官方指南提供）随 README 展示。
-- [ ] **提交 G-Star 认证申请**（https://atomgit.com/g-star/apply）
-  - 需人工在 AtomGit 完成：仓库简介与头像、Topics、确认 License 被识别为 Apache-2.0、
-    可选开启仓库自动双向同步；评审周期 1-2 个工作日。
+- [x] **G-Star 申请与孵化**（2026-12-12 用户确认已进入孵化阶段）
+  - 申请提交不再是待办；仓库简介 / Topics / License 识别等前置材料此前已备齐（见上条）；
+  - 认证结果等待中，不再作为代码侧遗漏或短期验收阻塞项跟踪。
 
 ### Sprint 2 · v0.3.0（第 4~6 周）
 
@@ -116,7 +116,7 @@
 
 - [x] `cargo test --workspace` 全绿；每个新检查器覆盖「命中 / 不命中 / 边界阈值 / 忽略规则」四类用例（沿用现有中文测试名 + `TestRepo` 范式）；
 - [x] 对真实中型仓库扫描，五个维度均产出真实结论（本仓库自体验证：五维全部计分，无占位假分）；
-- [ ] G-Star 认证通过。
+- G-Star 已进入孵化阶段，认证结果等待中，不作为短期验收阻塞项。
 
 ---
 

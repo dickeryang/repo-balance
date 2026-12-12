@@ -92,6 +92,14 @@ export interface RadarPoint {
   findingCount: number
 }
 
+/** 内容读取跳过统计（与后端 ContentSkipStatsDto 同口径）。 */
+export interface ContentSkipStats {
+  oversized: number
+  budgetExhausted: number
+  binary: number
+  readError: number
+}
+
 export interface ScanReport {
   repoPath: string
   findings: Finding[]
@@ -103,6 +111,8 @@ export interface ScanReport {
   cancelled: boolean
   /** 历史范围受限时的告知文案；全量扫描为 null。 */
   scopeNote: string | null
+  /** 内容读取受限而未参与文本检查的文件数；旧报告缺字段时按 0 处理。 */
+  contentSkipped?: ContentSkipStats
 }
 
 export interface ProgressEvent {

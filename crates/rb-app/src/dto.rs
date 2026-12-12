@@ -60,6 +60,33 @@ pub struct ScoresDto {
     pub security: Option<u8>,
 }
 
+/// 内容读取跳过统计 DTO（camelCase 镜像 `ContentSkipStats`）。
+///
+/// 字段全部 `#[serde(default)]`：旧持久化报告 / 旧前端报告缺字段时按 0 处理。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentSkipStatsDto {
+    #[serde(default)]
+    pub oversized: usize,
+    #[serde(default)]
+    pub budget_exhausted: usize,
+    #[serde(default)]
+    pub binary: usize,
+    #[serde(default)]
+    pub read_error: usize,
+}
+
+impl From<rb_core::model::slice_meta::ContentSkipStats> for ContentSkipStatsDto {
+    fn from(s: rb_core::model::slice_meta::ContentSkipStats) -> Self {
+        Self {
+            oversized: s.oversized,
+            budget_exhausted: s.budget_exhausted,
+            binary: s.binary,
+            read_error: s.read_error,
+        }
+    }
+}
+
 /// 雷达图单维数据点 DTO。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -302,6 +329,9 @@ pub struct ScanReportDto {
     /// 避免「受限结论」被误读为「全量结论」。
     #[serde(default)]
     pub scope_note: Option<String>,
+    /// 内容读取受限而未参与文本检查的文件（分原因），避免「未扫描」静默。
+    #[serde(default)]
+    pub content_skipped: ContentSkipStatsDto,
 }
 
 // ===== From 转换（rb-core 模型 → DTO）=====
@@ -402,6 +432,7 @@ impl From<ScanReport> for ScanReportDto {
             engine_version: r.engine_version,
             cancelled: false,
             scope_note: None,
+            content_skipped: r.content_skipped.into(),
         }
     }
 }
@@ -454,6 +485,7 @@ mod tests {
             started_at: 1,
             duration_ms: 100,
             checker_timings: Vec::new(),
+            content_skipped: Default::default(),
             engine_version: "0.1.0".into(),
         };
         let dto = ScanReportDto::from(report);
@@ -474,6 +506,39 @@ mod tests {
         assert_eq!(history_point.finding_count, 0);
     }
 
+    #[test]
+    fn scan_report_dto_内容跳过统计_camelCase且旧报告缺字段按0() {
+        use rb_core::model::slice_meta::{ContentSkipReason, ContentSkipStats};
+        let mut stats = ContentSkipStats::default();
+        stats.add(ContentSkipReason::Oversized);
+        stats.add(ContentSkipReason::BudgetExhausted);
+        let report = ScanReport {
+            repo_path: "/tmp/demo".into(),
+            findings: vec![],
+            scores: Scores {
+                structure: Some(100),
+                history: None,
+                branches: None,
+                deps: None,
+                security: None,
+            },
+            started_at: 1,
+            duration_ms: 2,
+            checker_timings: vec![],
+            content_skipped: stats,
+            engine_version: "0.1.0".into(),
+        };
+        let json = serde_json::to_string(&ScanReportDto::from(report)).unwrap();
+        assert!(json.contains("\"contentSkipped\""), "{json}");
+        assert!(json.contains("\"budgetExhausted\":1"), "{json}");
+
+        // 字段演进纪律：旧持久化报告缺该字段时按 0 处理，不得反序列化失败。
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        value.as_object_mut().unwrap().remove("contentSkipped");
+        let back: ScanReportDto = serde_json::from_value(value).unwrap();
+        assert_eq!(back.content_skipped.oversized, 0);
+    }
+
     /// 未覆盖维度（None）在雷达点上保持 N/A 而非 0。
     #[test]
     fn scan_report_dto_未覆盖维度为None() {
@@ -490,6 +555,7 @@ mod tests {
             started_at: 1,
             duration_ms: 100,
             checker_timings: Vec::new(),
+            content_skipped: Default::default(),
             engine_version: "0.1.0".into(),
         };
         let dto = ScanReportDto::from(report);

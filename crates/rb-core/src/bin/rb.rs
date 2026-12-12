@@ -459,8 +459,10 @@ fn print_json(
             )
         })
         .collect();
+    // 内容读取跳过统计：CLI --json 同样如实标注未参与文本检查的文件数。
+    let skipped = &report.content_skipped;
     println!(
-        r#"{{"repo":"{}","totalScore":{},"findingCount":{},"critical":{},"warning":{},"info":{},"scope":{},"checkerTimings":[{}],"findings":[{}]}}"#,
+        r#"{{"repo":"{}","totalScore":{},"findingCount":{},"critical":{},"warning":{},"info":{},"scope":{},"checkerTimings":[{}],"contentSkipped":{{"oversized":{},"budgetExhausted":{},"binary":{},"readError":{}}},"findings":[{}]}}"#,
         json_escape(&snap.path),
         total_score,
         report.findings.len(),
@@ -469,6 +471,10 @@ fn print_json(
         info,
         scope_json,
         timings_json.join(","),
+        skipped.oversized,
+        skipped.budget_exhausted,
+        skipped.binary,
+        skipped.read_error,
         findings_json.join(",")
     );
 }
