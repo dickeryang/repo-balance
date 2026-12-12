@@ -1,0 +1,52 @@
+CHANGELOG.md
+  h_f280b1f11809dc 7-16,19,40,42-49,57,243
+README.md
+  h_f280b1f11809dc 291
+README_EN.md
+  h_f280b1f11809dc 305
+crates/rb-app/src/commands.rs
+  h_f280b1f11809dc 11,155,172,196,207-209,212,288-290,311,731,733-736,738-739,800-802,834-850,1105,1138-1140,1325,1340-1374,1392,1413,1437,1466
+crates/rb-app/src/dto.rs
+  h_f280b1f11809dc 63-89,332-334,435,488,509-541,558
+crates/rb-app/src/report_pdf.rs
+  h_f280b1f11809dc 31,254-261,316-349,359,375-377,382,387,398,409-410,412-413,568,608-664
+crates/rb-app/src/state.rs
+  h_f280b1f11809dc 1-4,7,9-18,22,28,32-34,37-41,43-48,51-61,64-77,86-149
+crates/rb-core/src/bin/rb.rs
+  h_f280b1f11809dc 462-463,465,474-477
+crates/rb-core/src/engine/scan.rs
+  h_f280b1f11809dc 11,123-127,133-146,203-204,211,213-217,229-239,309
+crates/rb-core/src/git/repo.rs
+  h_f280b1f11809dc 7-8,220-231,238-243,248-255,259,263-268,287-298,306-309,314-323,325-329,332-337,585-607,637,867,897,915,942,956-970,973,976-981,1194,1313-1316,1324-1327,1337-1340,1348-1353
+crates/rb-core/src/model/mod.rs
+  h_f280b1f11809dc 92,99-126
+crates/rb-core/src/model/report.rs
+  h_f280b1f11809dc 4,113-115
+crates/rb-core/src/model/slice_meta.rs
+  h_f280b1f11809dc 1-2,7-85
+docs/roadmap.md
+  h_f280b1f11809dc 60,66,90-92,119
+ui/src/i18n/index.ts
+  h_f280b1f11809dc 217,518
+ui/src/ipc/commands.ts
+  h_f280b1f11809dc 29-31,35-36,39-41
+ui/src/stores/scan.test.ts
+  h_f280b1f11809dc 92,117-122,153-154,167,179,187,286-304,686-703
+ui/src/stores/scan.ts
+  h_f280b1f11809dc 139-141,455-456,485-486,498-500,576-586,696
+ui/src/types/models.ts
+  h_f280b1f11809dc 95-102,114-115
+ui/src/views/ReportView.vue
+  h_f280b1f11809dc 2,15-25,59-61
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "f23a4ba7290430252d649e7e76a603247e2231db",
+  "prompts": {},
+  "humans": {
+    "h_f280b1f11809dc": {
+      "author": "dickeryang <dickeryang@foxmail.com>"
+    }
+  }
+}
