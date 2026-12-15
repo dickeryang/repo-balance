@@ -1,0 +1,109 @@
+docs/plugins.md
+  s_9acf93374f2674::t_f71723850c3564 212
+  s_9acf93374f2674::t_d258fc30458b18 1-31,35-137,139-211,213-272
+  s_9acf93374f2674::t_8081cbc3984800 32-34
+  s_9acf93374f2674::t_5a2cf19d15eac4 138
+docs/roadmap.md
+  s_9acf93374f2674::t_e6cd38d23f0af8 135
+  s_9acf93374f2674::t_3623b253de24b4 5,16,209-210,212-219,221
+  s_9acf93374f2674::t_8720c21704e032 220
+  s_9acf93374f2674::t_987d207adff77d 211
+  s_9acf93374f2674::t_9f7ea86b3d17fd 37
+  s_9acf93374f2674::t_373366d23778fa 9
+README_EN.md
+  s_9acf93374f2674::t_77ae027459b8ec 213-222,224,236,269,285,287,329
+  s_9acf93374f2674::t_3d3d3799183ed2 265
+  s_9acf93374f2674::t_4d975b8922973b 67
+  s_9acf93374f2674::t_0ba865edb75c5f 223
+crates/rb-core/Cargo.toml
+  s_9acf93374f2674::t_bc06bb0826ea3a 18-19
+crates/rb-app/src/commands.rs
+  s_9acf93374f2674::t_e9246fa465cc27 297-482,484-503,505-516,518-520,522-528,540-541
+  s_9acf93374f2674::t_9912b72419101c 517,521,529-539,1382-1384,1757-1816
+  s_9acf93374f2674::t_bad297afa4228f 483,504
+  s_9acf93374f2674::t_231bef755a523b 10,18,25,34-40,215-218
+docs/custom-rules.md
+  s_9acf93374f2674::t_54256d919f6b3d 4-5,90-92
+crates/rb-app/src/dto.rs
+  s_9acf93374f2674::t_29f62a4b7aa086 259-283
+ui/src/views/settings/PluginPanel.vue
+  s_9acf93374f2674::t_afb0ba3474047a 1-48,50-169,172-215,217-228
+  s_9acf93374f2674::t_194985e0a5e9a7 49,170-171,216
+CHANGELOG.md
+  s_9acf93374f2674::t_cb834a1674a7e5 18
+  s_9acf93374f2674::t_090d9a776107c8 9-13,15-17,19
+  s_9acf93374f2674::t_2f3375a6ee5edc 14
+ui/src/i18n/index.ts
+  s_9acf93374f2674::t_36a711c3d96e8d 78,401
+  s_9acf93374f2674::t_0be8194ba06c5a 69-77,79-90,392-400,402-413
+docs/ci-integration.md
+  s_9acf93374f2674::t_6cc458f51cacf5 8,22
+  s_9acf93374f2674::t_b6be97952a4968 67-83,107,138
+SECURITY_EN.md
+  s_9acf93374f2674::t_43949ffe3dae0f 5,53
+crates/rb-core/src/engine/scan.rs
+  s_9acf93374f2674::t_72d49b788da65d 47,55-56
+  s_9acf93374f2674::t_e307da748a31dc 105,164,193,271,287
+crates/rb-core/src/error.rs
+  s_9acf93374f2674::t_adfdecb9c43562 33-36
+crates/rb-core/src/checker/context.rs
+  s_9acf93374f2674::t_93a1a6ca2fd652 70
+crates/rb-app/src/error.rs
+  s_9acf93374f2674::t_959334b47fe00d 22-23,68-77
+  s_9acf93374f2674::t_2794b7d29ec01c 78
+crates/rb-core/src/plugin.rs
+  s_9acf93374f2674::t_a5b4ff5e1425e4 1073-1090
+  s_9acf93374f2674::t_fc53d034e4529c 38-41,242-250,266-271,1071-1072,1091-1099
+  s_9acf93374f2674::t_0cfd6865d6dc9e 556-567
+  s_9acf93374f2674::t_565bc52d45a21e 21-23,272-275
+  s_9acf93374f2674::t_d2f2b68905ca60 812
+  s_9acf93374f2674::t_bad297afa4228f 323-324,342-346,386,494-498,545,577,781-786,869,892-898,946-949,1046,1058,1060
+  s_9acf93374f2674::t_74292c7a444795 1-20,24-37,42-241,251-265,276-322,325-341,347-385,387-493,499-544,546-555,568-576,578-780,787-811,813-868,870-891,899-945,950-1045,1047-1057,1059,1061-1070,1100-1101
+crates/rb-app/src/main.rs
+  s_9acf93374f2674::t_0aa4ab8236a572 9-12,41-43
+ui/src/ipc/commands.ts
+  s_9acf93374f2674::t_152e1a9f53121c 5,79-92
+  s_9acf93374f2674::t_adf85e3b132ce1 93
+SECURITY.md
+  s_9acf93374f2674::t_8acf6ee5565620 5,55
+crates/rb-core/src/bin/rb.rs
+  s_9acf93374f2674::t_bbbacc5f5017f6 62-63
+  s_9acf93374f2674::t_efca967b7b72d5 220-221,234,263-272,318
+  s_9acf93374f2674::t_86cdd593893ca5 2-3,14,33-39,142-148,164
+  s_9acf93374f2674::t_ce17d94110bb0d 608-628,630,635-643,648,658,671-674
+  s_9acf93374f2674::t_bad297afa4228f 336,629,631-634
+  s_9acf93374f2674::t_6e6e3c46237079 365,374-380,463,507,515
+README.md
+  s_9acf93374f2674::t_c1947819e5ea5e 285,287
+  s_9acf93374f2674::t_781ce6c3ce40a8 65
+  s_9acf93374f2674::t_e05c11c8708f88 265
+  s_9acf93374f2674::t_8b2856d8161be9 213-222,224,236,269,315
+  s_9acf93374f2674::t_049502e1c1d8d5 223
+ui/src/views/SettingsView.vue
+  s_9acf93374f2674::t_9904721d7471df 10,100-101
+  s_9acf93374f2674::t_668692295a3578 102
+crates/rb-core/src/lib.rs
+  s_9acf93374f2674::t_778e1408f77dcd 19
+crates/rb-core/src/checker/mod.rs
+  s_9acf93374f2674::t_22160592de3199 42-45
+ui/src/types/models.ts
+  s_9acf93374f2674::t_00b196de2fff6c 251-270
+Cargo.lock
+  s_9acf93374f2674::t_bebee394df2196 3593
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "334899c8c652a80487e581bc74f3003a31492ba9",
+  "prompts": {},
+  "sessions": {
+    "s_9acf93374f2674": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d8896d7c0ffe21wm3EqUguAHH8",
+        "model": "deepseek-v4.1-flash-free"
+      },
+      "human_author": "dickeryang <dickeryang@foxmail.com>"
+    }
+  }
+}
