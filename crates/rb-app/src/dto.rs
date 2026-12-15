@@ -256,6 +256,31 @@ impl ScanConfigDto {
     }
 }
 
+/// WASM 检查器插件信息 DTO（camelCase）。
+///
+/// `error` 为 `Some` 时表示该文件存在但无法加载：设置页照常列出它并显示原因，
+/// 扫描启动前会再次校验并快速失败（不静默跳过）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginInfoDto {
+    /// 插件 id（加载失败时为文件名主干，仅用于展示）。
+    pub id: String,
+    /// 人类可读名称（加载失败时回退文件名）。
+    pub name: String,
+    /// 插件版本（加载失败时为空）。
+    pub version: String,
+    /// 一句话说明。
+    pub description: String,
+    /// 声明的维度（加载失败时为空）。
+    pub categories: Vec<Category>,
+    /// 应用数据目录内的文件名（移除时按它定位，避免路径穿越）。
+    pub file_name: String,
+    /// 文件体积（字节）。
+    pub bytes: u64,
+    /// 加载 / 校验失败原因；`None` 表示可用。
+    pub error: Option<String>,
+}
+
 /// 离线漏洞库索引状态 DTO（camelCase）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

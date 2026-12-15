@@ -5,7 +5,7 @@
 ## CLI 用法
 
 ```bash
-rb scan <path> [--ci|--json|--quiet] [--max-commits N] [--since-days N] [--vuln-db FILE] [--rules FILE]
+rb scan <path> [--ci|--json|--quiet] [--max-commits N] [--since-days N] [--vuln-db FILE] [--rules FILE] [--plugin FILE]…
 ```
 
 ### 选项
@@ -19,6 +19,7 @@ rb scan <path> [--ci|--json|--quiet] [--max-commits N] [--since-days N] [--vuln-
 | `--since-days N` | 只遍历最近 N 天的提交（N > 0），大仓库提速 |
 | `--vuln-db FILE` | 离线漏洞库索引（JSONL）；不指定则不做依赖漏洞匹配 |
 | `--rules FILE` | 自定义规则（JSON 数组）；不指定则不启用 `custom-rules` 检查器 |
+| `--plugin FILE` | WASM 检查器插件；可重复指定。加载失败（WASM / 元数据 / ABI / id 冲突）即退出码 1 |
 
 `--max-commits` 与 `--since-days` 可叠加，取交集。历史遍历与提交数近似线性，
 超大仓库建议限制范围以控制流水线时长：
@@ -63,6 +64,23 @@ rb scan . --ci --rules ./ci/repobalance-rules.json
 - 规则文件不存在 / JSON 非法 / 正则无法编译一律**快速失败**（退出码 1），不做静默降级；
 - 格式与行为口径（命中聚合、样本掩码、单规则 50 文件上限）见 [`custom-rules.md`](custom-rules.md)。
 
+## WASM 检查器插件
+
+团队自有的检查器可以编译成 `.wasm` 随仓库提交，CI 用 `--plugin` 显式加载：
+
+```bash
+# 先校验插件（WASM 结构 / 零宿主导入 / 元数据 / ABI），再扫描
+rb plugin ./ci/todo-scan.wasm
+rb scan . --ci --plugin ./ci/todo-scan.wasm
+```
+
+- 插件在 wasmi 沙箱中运行，**禁止任何宿主导入**（不能访问文件系统 / 网络 / 环境变量），
+  并受燃料、内存、输出与结论条数上限约束；
+- 插件加载失败（文件损坏 / 元数据非法 / ABI 不匹配 / id 冲突）一律**快速失败**（退出码 1），
+  不做静默降级；
+- 运行期失败（陷阱 / 燃料耗尽 / 输出非法）只让该插件产出一条 `Info` 结论，整次扫描继续；
+- ABI、元数据格式、输入输出 JSON 与资源上限见 [`plugins.md`](plugins.md)。
+
 ## 忽略规则校验
 
 `.repobalance-ignore` 随仓库提交，但「写了却不会生效」的规则既不会报错、也不会生效
@@ -86,6 +104,7 @@ rb ignore .
 | 2 | 存在 Critical 问题（CI 应标记失败） |
 
 > `rb ignore` 独立口径：0 = 检查通过（含仓库未配置忽略规则），1 = 存在可疑规则 / 读取失败。
+> `rb plugin` 独立口径：0 = 插件校验通过，1 = WASM / 元数据 / ABI 校验失败。
 
 ## 官方 GitHub Action（一行接入）
 
@@ -116,7 +135,7 @@ jobs:
 | 输入 | 默认 | 说明 |
 |---|---|---|
 | `path` | `.` | 要体检的仓库或目录 |
-| `args` | 空 | 附加 CLI 参数（`--max-commits` / `--since-days` / `--rules` / `--vuln-db`） |
+| `args` | 空 | 附加 CLI 参数（`--max-commits` / `--since-days` / `--rules` / `--vuln-db` / `--plugin`） |
 | `cli-version` | `latest` | CLI 来源 Release tag；建议 pin 到具体版本保证可复现 |
 | `fail-on` | `critical` | `critical` = 存在 Critical 失败；`never` = 只报告不拦截 |
 | `comment` | `false` | 在 PR 上发表 / 原位更新体检评论（仅 pull_request 事件） |

@@ -44,7 +44,7 @@ const HISTORY_FILE_CONTENT_TOTAL_BUDGET: u64 = 64 * 1_048_576;
 /// `check` 阶段每个检查器上报两条事件：进入时 `checker_id` 非空、
 /// `finding_count` 为 None（运行中）；完成时 `finding_count` 携带该检查器
 /// 产出的 finding 数。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanProgress {
     /// 阶段标识（封闭集，见结构体文档）。
     pub stage: &'static str,
@@ -52,8 +52,8 @@ pub struct ScanProgress {
     pub done: usize,
     /// 阶段内单元总数（0 表示无确定总量）。
     pub total: usize,
-    /// 检查器 id（仅 `check` 阶段非空）。
-    pub checker_id: &'static str,
+    /// 检查器 id（仅 `check` 阶段非空；插件 id 在运行时载入，故为 owned）。
+    pub checker_id: String,
     /// 检查器产出的 finding 数（仅 check 完成事件携带）。
     pub finding_count: Option<usize>,
 }
@@ -102,7 +102,7 @@ pub fn scan_with_progress(
                 stage,
                 done,
                 total,
-                checker_id: "",
+                checker_id: String::new(),
                 finding_count: None,
             });
         }
@@ -161,7 +161,7 @@ pub fn scan_with_progress(
                             stage: "history",
                             done,
                             total,
-                            checker_id: "",
+                            checker_id: String::new(),
                             finding_count: None,
                         })
                     }
@@ -190,7 +190,7 @@ pub fn scan_with_progress(
                             stage: "history",
                             done,
                             total,
-                            checker_id: "",
+                            checker_id: String::new(),
                             finding_count: None,
                         })
                     }
@@ -268,7 +268,7 @@ pub fn scan_with_progress(
                 stage: "check",
                 done: i,
                 total: total_checkers,
-                checker_id: checker.id(),
+                checker_id: checker.id().to_owned(),
                 finding_count: None,
             });
         }
@@ -284,7 +284,7 @@ pub fn scan_with_progress(
                 stage: "check",
                 done: i + 1,
                 total: total_checkers,
-                checker_id: checker.id(),
+                checker_id: checker.id().to_owned(),
                 finding_count: Some(findings.len() - before),
             });
         }

@@ -2,7 +2,7 @@
 
 [简体中文](SECURITY.md) | English
 
-RepoBalance is a **local-first** desktop tool: scanning and reporting never touch the network, never upload data, and never execute code from the repositories it scans (it only reads Git objects and worktree files). The only outbound behaviour is the update check the user triggers explicitly from the settings page (off by default); see [Network behaviour](#network-behaviour). Security issues therefore fall into two very different categories:
+RepoBalance is a **local-first** desktop tool: scanning and reporting never touch the network, never upload data, and never execute code from the repositories it scans (it only reads Git objects and worktree files; WASM checkers explicitly imported by the user run in a zero-host-import sandbox, see the security boundaries below). The only outbound behaviour is the update check the user triggers explicitly from the settings page (off by default); see [Network behaviour](#network-behaviour). Security issues therefore fall into two very different categories:
 
 | Category | Examples | Use this process? |
 |---|---|---|
@@ -50,6 +50,7 @@ These constraints are intentional and are not vulnerabilities in themselves. If 
 - **Single source of paths**: only the system directory picker; no free-text path input
 - **Masked evidence**: secret values are masked while the evidence is built inside `rb-core`; neither IPC nor exports restore them
 - **Read-only scanning**: repository scripts are never executed and scanned repositories are never modified; the one exception is `.repobalance-ignore` saved from the settings page (ignore rules must travel with the repository) — the git object database and commit history are never touched
+- **WASM plugin sandbox**: checkers explicitly imported by the user run in the wasmi interpreter with **all host imports forbidden** (no filesystem / network / environment entry points) and are bounded by fuel, memory, output and finding-count limits; a load failure blocks the scan with an explicit error, while a runtime failure only yields an Info finding for that plugin and never aborts the scan
 
 ## Network behaviour
 

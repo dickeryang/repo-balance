@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import type {
   CustomRule,
   IgnoreCheck,
+  PluginInfo,
   RepoSnapshot,
   ScanReport,
   ScanConfig,
@@ -73,6 +74,21 @@ export async function importVulnIndex(): Promise<number | null> {
 /** 查询离线漏洞库状态；未载入时返回 null。 */
 export async function vulnIndexInfo(): Promise<VulnIndexInfo | null> {
   return invoke<VulnIndexInfo | null>('vuln_index_info')
+}
+
+/** 列出已导入的 WASM 检查器插件（含加载失败的文件与原因）。 */
+export async function listPlugins(): Promise<PluginInfo[]> {
+  return invoke<PluginInfo[]>('list_plugins')
+}
+
+/** 导入 WASM 插件：弹文件对话框，返回插件信息（取消时为 null）。 */
+export async function importPlugin(): Promise<PluginInfo | null> {
+  return invoke<PluginInfo | null>('import_plugin')
+}
+
+/** 移除已导入的插件（按插件目录内的文件名定位）。 */
+export async function removePlugin(fileName: string): Promise<void> {
+  return invoke<void>('remove_plugin', { fileName })
 }
 
 /** 导入自定义规则：弹文件对话框，返回已校验的规则列表（取消时为 null）。 */

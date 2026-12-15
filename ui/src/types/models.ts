@@ -248,6 +248,26 @@ export interface VulnIndexInfo {
   bytes: number
 }
 
+/** 已导入的 WASM 检查器插件（应用数据目录 plugins/）。 */
+export interface PluginInfo {
+  /** 插件 id（加载失败时为文件名主干）。 */
+  id: string
+  /** 人类可读名称。 */
+  name: string
+  /** 插件版本（加载失败时为空字符串）。 */
+  version: string
+  /** 一句话说明。 */
+  description: string
+  /** 声明的检查维度（加载失败时为空）。 */
+  categories: Category[]
+  /** 插件目录内的文件名（移除时回传）。 */
+  fileName: string
+  /** 文件体积（字节）。 */
+  bytes: number
+  /** 加载 / 校验失败原因；null 表示可用。 */
+  error: string | null
+}
+
 /** 忽略规则静态检查的问题类别（与后端 IgnoreLintKind 一致，snake_case）。 */
 export type IgnoreLintKind = 'empty_pattern' | 'backslash' | 'duplicate'
 

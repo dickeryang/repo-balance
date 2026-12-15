@@ -7,6 +7,7 @@ import * as ipc from '../ipc/commands'
 import type { VulnIndexInfo } from '../types/models'
 import ConfigPanel from './connect/ConfigPanel.vue'
 import IgnoreRulesEditor from './settings/IgnoreRulesEditor.vue'
+import PluginPanel from './settings/PluginPanel.vue'
 import UpdatePanel from '../components/UpdatePanel.vue'
 
 const store = useScanStore()
@@ -95,6 +96,9 @@ onMounted(refreshVulnInfo)
     </div>
     <p class="dim hint">{{ t('vuln.hint') }}</p>
   </div>
+
+  <!-- WASM 检查器插件：本机应用数据目录，不写入被检查仓库 -->
+  <PluginPanel />
 
   <!-- 唯一联网入口：默认不发起任何请求，仅在用户显式操作时联网 -->
   <UpdatePanel />

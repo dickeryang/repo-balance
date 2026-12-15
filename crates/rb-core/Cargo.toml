@@ -15,6 +15,8 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+# WASM 检查器插件沙箱（纯 Rust 解释器，无 JIT、无宿主导入）。
+wasmi = "0.40"
 
 [[bin]]
 name = "rb"

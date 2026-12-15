@@ -19,6 +19,8 @@ pub fn map_error(e: RbError) -> String {
         RbError::VulnDb(_) => "离线漏洞库索引损坏，请重新生成或删除后重试".to_owned(),
         // 规则校验消息由本地生成（含规则 id / 序号），回显以助用户定位到具体规则。
         RbError::InvalidRule(msg) => format!("自定义规则无效: {msg}"),
+        // 插件错误可能携带本机插件路径，不回显原文；设置页会列出具体文件的失败原因。
+        RbError::Plugin(_) => "WASM 插件加载失败，请在设置页检查插件文件".to_owned(),
     }
 }
 
@@ -62,5 +64,16 @@ mod tests {
         ));
         assert!(msg.contains("自定义规则无效"));
         assert!(msg.contains("no-console"));
+    }
+
+    /// 插件错误不回显原文（可能含本机插件路径），文案指向设置页。
+    #[test]
+    fn 插件错误_不泄露路径() {
+        let msg = map_error(RbError::Plugin(
+            "读取插件 /Users/me/plugin.wasm 失败".into(),
+        ));
+        assert!(!msg.contains("/Users/me"));
+        assert!(msg.contains("插件"));
+        assert!(msg.contains("设置页"));
     }
 }

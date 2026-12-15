@@ -6,6 +6,17 @@
 
 ## [未发布]
 
+### 新增
+
+- **WASM 检查器插件（沙箱）**：第三方检查器可用任意能产出 WASM 的语言编写，运行在 wasmi 0.40 纯解释器中：
+  - **能力边界**：模块不得声明任何 import（文件系统 / 网络 / WASI / 环境变量一律无入口），加载期直接拒绝；每次 `check` 新建 Store / Instance，状态不跨调用累积；
+  - **ABI v1（JSON 进出）**：导出 `memory` + `rb_alloc(len)->ptr` + `rb_meta()->packed` + `rb_check(ptr,len)->packed`；元数据校验 id / 名称 / 维度 / 切片计划（最多 16 个，`working_tree` 明确拒绝），输出校验维度必须已声明、字段长度、条数上限，并统一加 `plugin.<id>.` 命名空间后去重排序；
+  - **资源上限**：单次 50M 指令燃料、64 MiB 线性内存、48 MiB 输入、8 MiB 输出、1,000 条结论、64 KiB 元数据；模块文件 64 MiB（桌面端导入 32 MiB）；超限 / 陷阱只让本插件失败（运行期转一条 `plugin.<id>.error` 的 Info 结论），不中断整次扫描；
+  - **CLI**：`rb scan … --plugin FILE`（可重复）加载插件；新增 `rb plugin FILE` 只读校验（WASM / 无 import / 元数据 / ABI）；`--json` 增加 `pluginCount` 字段，人类可读输出列出已启用插件；
+  - **桌面端**：设置页新增「检查器插件（WASM）」：导入（先校验后原子写入应用数据目录 `plugins/<id>.wasm`）、列表（名称 / id / 版本 / 维度 / 体积，加载失败显示原因）、移除（文件名白名单拒绝路径穿越）；扫描启动前统一装配注册表，任何插件加载失败快速失败，不静默跳过；
+  - 内核结构调整：`Checker::id` 返回 `&str`（插件 id 运行时载入）、`ScanProgress.checker_id` 改为 `String`、`SliceData` 补 `Serialize/Deserialize`（插件输入）、新增 `RbError::Plugin`；
+  - 文档：[`docs/plugins.md`](docs/plugins.md)（ABI / 元数据 / 输入输出 / 资源与失败语义）；新增 13 个沙箱与 ABI 用例、4 个桌面端插件目录 / 体积 / 路径穿越用例、1 个错误映射用例。
+
 ### 修复
 
 - **v0.5.0 发布前遗留问题的收尾**（对应 0.5.0 各轮审查中如实记录、但本轮未做的观察项）：

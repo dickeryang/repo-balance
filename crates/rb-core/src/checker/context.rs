@@ -67,7 +67,7 @@ impl Default for ScanConfig {
 /// 载荷均为强类型视图：文件内容切片携带受预算约束的文本内容
 /// （[`FileContent::content`] 为 `None` 表示未读取，结构元数据始终齐全），
 /// 其余切片为纯元数据视图，不含 blob 内容字节。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum SliceData {
     /// 文件内容切片的采集结果（FileContents 请求）：路径 + 大小 + 文本内容。
     FileContents(Vec<FileContent>),

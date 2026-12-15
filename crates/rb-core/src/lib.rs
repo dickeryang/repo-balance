@@ -16,6 +16,7 @@ pub mod git;
 mod glob;
 pub mod ignore;
 pub mod model;
+pub mod plugin;
 pub mod rules;
 mod timefmt;
 pub mod vuln;

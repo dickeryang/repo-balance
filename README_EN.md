@@ -64,7 +64,7 @@ cargo run -p rb-core --bin rb scan ./demo-repo
 |---|---|
 | Desktop shell | Tauri 2 (native Rust WebView, zero Electron) |
 | Frontend | Vue 3 + TypeScript + Pinia + Vite 4 |
-| Checker core | Rust (git2 + rayon + serde + thiserror) |
+| Checker core | Rust (git2 + rayon + serde + thiserror + wasmi plugin sandbox) |
 | IPC | Tauri IPC (invoke commands + emit events) |
 
 ## Prerequisites
@@ -210,6 +210,18 @@ cargo run -p rb-core --bin rb ignore ./demo-repo
 
 It prints how many user rules and built-in defaults apply, and lists rules that would silently do nothing (empty pattern / backslash / duplicate). Exit code 1 when any suspicious rule is found, so it fits CI or a pre-commit hook.
 
+Checkers can also be extended with WASM plugins (sandboxed, zero host imports):
+
+```bash
+# Validate the plugin ABI / metadata read-only
+cargo run -p rb-core --bin rb plugin ./todo-scan.wasm
+
+# Load one or more plugins for a scan
+cargo run -p rb-core --bin rb scan ./demo-repo --plugin ./todo-scan.wasm
+```
+
+The plugin ABI (`rb_alloc` / `rb_meta` / `rb_check`), input/output JSON and resource limits are documented in [`docs/plugins.md`](docs/plugins.md) (Chinese). In `--json` output, `pluginCount` is the number of plugins actually loaded for the scan.
+
 ## Project Structure
 
 ```
@@ -221,6 +233,7 @@ repo-balance/
 │   │   │   ├── engine/       # Scan orchestration (plan → merge → collect → check)
 │   │   │   ├── git/          # Read-only git2 facade (no type leakage)
 │   │   │   ├── model/        # Data models (RepoSnapshot / Finding / ScanReport)
+│   │   │   ├── plugin.rs     # WASM checker-plugin sandbox (wasmi / ABI v1 / resource limits)
 │   │   │   ├── rules.rs      # Custom rule model (validation + compile to linear-time regex)
 │   │   │   └── bin/rb.rs     # CLI entry point
 │   │   └── build.rs          # Windows advapi32 link fixup
@@ -249,10 +262,11 @@ repo-balance/
 │   ├── package.json
 │   ├── vite.config.ts
 │   └── vitest.config.ts      # Vitest config (node env, store + pure helper unit tests)
-├── docs/                     # Documentation (roadmap / custom rules / ignore rules / CI integration / demo GIFs)
+├── docs/                     # Documentation (roadmap / custom rules / WASM plugins / ignore rules / CI integration / demo GIFs)
 │   ├── roadmap.md            # Authoritative roadmap (current state / goals / acceptance)
 │   ├── custom-rules.md       # Custom rule JSON format and behavior (Chinese)
 │   ├── ignore-rules.md       # Ignore-rule syntax, built-in defaults, editor & CLI semantics
+│   ├── plugins.md            # WASM checker-plugin ABI, input/output formats and resource limits (Chinese)
 │   ├── distribution.md       # Release & distribution handbook (update signing / package manifests / release notes)
 │   └── ci-integration.md     # CI integration guide
 ├── design/                   # Brand assets
@@ -268,8 +282,9 @@ repo-balance/
 - **CSP**: `default-src 'self'` (no external resource loading)
 - **Minimal permissions**: `core:default` + `dialog:allow-open` + `core:event:default` + `updater:default` + `process:default` (no fs/shell)
 - **Path sources**: system directory picker only — no free-text path input
-- **Local writes**: besides reports the user exports explicitly, the only files written are `scan-history.json` in the app data directory and — the one write into the repository being checked — `.repobalance-ignore` when the user saves ignore rules (they must travel with the repository); the git object database and commit history are never touched
+- **Local writes**: besides reports the user exports explicitly, the only files written are `scan-history.json` and `plugins/` (explicitly imported WASM checkers) in the app data directory and — the one write into the repository being checked — `.repobalance-ignore` when the user saves ignore rules (they must travel with the repository); the git object database and commit history are never touched
 - **Offline by default**: scanning, scoring, history, export and advisory-DB import make no network request; the only outbound call is the manual update check (off by default, optional check-on-startup), carrying no repository content or device identifiers
+- **Plugin sandbox**: WASM checkers run in the wasmi interpreter with **all host imports forbidden** (no filesystem / network / environment entry points) and are bounded by fuel, memory and output limits; a plugin that fails to load blocks the scan with an explicit error instead of being skipped silently
 - **Signed updates**: installers are signed with a minisign private key in the release pipeline and the public key is embedded; a missing or mismatched signature is rejected
 - **Masked evidence**: evidence is masked when constructed in `rb-core`; export/IPC never restores it
 - **Zero Tauri dependency in `rb-core`**: the core compiles as a standalone CLI, decoupled from any UI framework
@@ -311,6 +326,7 @@ Dimensions with no registered checker score `None` (shown as **N/A**) instead of
 - [x] **Large-repo throttle** — limit history traversal to the newest N commits / last N days (CLI `--max-commits` / `--since-days`, GUI "History Scope"); limited scans are labelled in the CLI, report page and exports
 - [x] **Scan scale estimate** — the connect view shows commits / files / size and an estimated duration (object count and duration are extrapolated from a sample); large repos get a suggested limit that can be applied in one click
 - [x] **Custom rules** — define team-specific checks in JSON (regex + path glob + severity + category + advice) and turn your own conventions into reproducible findings; managed via GUI forms with JSON import / export, and `--rules FILE` on the CLI; regex matching is linear-time, matched samples are masked, and each rule is capped at 50 file findings with an honest truncation notice (format: [`docs/custom-rules.md`](docs/custom-rules.md), Chinese)
+- [x] **WASM checker plugins** — third-party checkers run in a wasmi sandbox with **zero host imports** (no filesystem / network / environment access) and are bounded by 50M fuel, 64 MiB memory, 8 MiB output and 1,000 findings per call; ABI v1 exchanges JSON via `rb_alloc` / `rb_meta` / `rb_check`, and plugin findings are namespaced as `plugin.<id>.`; the CLI offers `--plugin FILE` plus `rb plugin FILE` validation, while the settings page can import / list / remove plugins (stored in the local app data directory, never written into the checked repository); a plugin that fails to load blocks the scan with an explicit error (ABI and formats: [`docs/plugins.md`](docs/plugins.md), Chinese)
 - [x] **Remote repository checkup** — shallow-clone a URL into a temp directory (`TempDir` RAII cleans up automatically) and reuse the local pipeline; the report path is the URL. CLI `rb scan-url <url> [--depth N]`, plus a remote-URL entry on the connect view. HTTPS URLs work out of the box; `git@host:` relies on the `insteadOf` rewrite in your git config, and `ssh://` is not enabled (it reports back with a "use HTTPS instead" hint)
 - [x] **Health trend analysis** — the history view charts "total + five dimensions" over time per repository (inline SVG, no chart dependency); N/A dimensions break the line instead of being interpolated, legend chips toggle curves, and per-point tooltips show time and value
 - [x] **Bulk multi-repository checkup** — select several folders at once to build a sequential queue where one failing repository never aborts the batch; the dashboard shows batch progress plus per-repo score / findings / criticals / duration ranked by score, averages count finished repositories only, and finished runs are written to history and can jump straight back into their report

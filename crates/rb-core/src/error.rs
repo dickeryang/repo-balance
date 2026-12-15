@@ -30,4 +30,8 @@ pub enum RbError {
     /// 自定义规则非法（JSON 结构错误 / 字段缺失 / 正则无法编译 / id 重复）。
     #[error("自定义规则错误: {0}")]
     InvalidRule(String),
+
+    /// WASM 检查器插件非法或执行失败（元数据 / ABI / 沙箱限制 / 输出格式）。
+    #[error("插件错误: {0}")]
+    Plugin(String),
 }

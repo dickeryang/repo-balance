@@ -39,7 +39,10 @@ pub use zombie_branches::ZombieBranchesChecker;
 /// - `suggestion` 必须为可执行中文建议。
 pub trait Checker: Send + Sync {
     /// 稳定唯一标识，如 `"big-files"` / `"zombie-branches"`。
-    fn id(&self) -> &'static str;
+    ///
+    /// 返回借用的字符串而非 `&'static str`：内置检查器使用静态字面量，
+    /// WASM 插件的 id 在运行时从元数据载入（见 [`crate::plugin`]）。
+    fn id(&self) -> &str;
 
     /// 所属检查维度。
     ///

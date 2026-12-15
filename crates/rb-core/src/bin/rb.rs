@@ -1,5 +1,6 @@
 //! CLI 入口：
-//! `rb scan <path> [--ci|--json|--quiet] [--max-commits N] [--since-days N] [--vuln-db FILE] [--rules FILE]`
+//! `rb scan <path> [--ci|--json|--quiet] [--max-commits N] [--since-days N] [--vuln-db FILE] [--rules FILE] [--plugin FILE]…`
+//! `rb plugin <file>` 校验 WASM 检查器插件元数据与 ABI。
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -10,6 +11,7 @@ use rb_core::checker::{
 use rb_core::engine::scan::scan_with_progress;
 use rb_core::git::GitRepo;
 use rb_core::model::finding::Severity;
+use rb_core::plugin::{PluginChecker, WasmPlugin};
 use rb_core::rules::load_rules_json;
 use rb_core::{RbError, Result};
 
@@ -27,6 +29,13 @@ fn main() -> ExitCode {
             return usage();
         };
         return cmd_ignore(Path::new(&p));
+    }
+    if cmd == "plugin" {
+        let Some(p) = args.next() else {
+            eprintln!("缺少 <file> 参数");
+            return usage();
+        };
+        return cmd_plugin(Path::new(&p));
     }
     if cmd != "scan" && cmd != "scan-url" {
         eprintln!("未知命令: {cmd}");
@@ -50,6 +59,8 @@ fn main() -> ExitCode {
     let mut vuln_db: Option<PathBuf> = None;
     // 自定义规则文件（JSON 数组）；不指定时不启用自定义规则检查器。
     let mut rules_file: Option<PathBuf> = None;
+    // WASM 检查器插件（可重复）；加载失败快速失败，不静默跳过。
+    let mut plugins: Vec<PathBuf> = Vec::new();
     // 远程体检浅克隆深度（仅 scan-url 生效）。
     let mut depth: i32 = rb_core::git::DEFAULT_CLONE_DEPTH;
     while let Some(flag) = args.next() {
@@ -128,6 +139,13 @@ fn main() -> ExitCode {
                 };
                 rules_file = Some(PathBuf::from(raw));
             }
+            "--plugin" => {
+                let Some(raw) = args.next() else {
+                    eprintln!("--plugin 需要 .wasm 文件路径参数");
+                    return usage();
+                };
+                plugins.push(PathBuf::from(raw));
+            }
             other => {
                 eprintln!("未知选项: {other}");
                 return usage();
@@ -143,6 +161,7 @@ fn main() -> ExitCode {
         since_days,
         vuln_db,
         rules_file,
+        plugins,
     };
     let outcome = if is_remote {
         // 远程体检：浅克隆到临时目录后复用本地扫描管线；TempDir RAII
@@ -198,6 +217,8 @@ struct ScanOptions {
     vuln_db: Option<PathBuf>,
     /// 自定义规则（JSON 数组）路径；None 时不注册自定义规则检查器。
     rules_file: Option<PathBuf>,
+    /// WASM 检查器插件文件；空表示不加载插件。
+    plugins: Vec<PathBuf>,
 }
 
 /// 返回 `Ok(true)` 表示存在 Critical finding（CI 应以退出码 2 标记）。
@@ -210,6 +231,7 @@ fn run_scan(path: &Path, options: &ScanOptions) -> Result<bool> {
         since_days,
         vuln_db,
         rules_file,
+        plugins,
     } = options;
     let (ci, json, quiet) = (*ci, *json, *quiet);
     let (max_commits, since_days) = (*max_commits, *since_days);
@@ -236,6 +258,16 @@ fn run_scan(path: &Path, options: &ScanOptions) -> Result<bool> {
     let rules_count = custom_rules.len();
     if !custom_rules.is_empty() {
         registry.register(Box::new(CustomRulesChecker::new(custom_rules)?))?;
+    }
+
+    // WASM 插件：显式指定的文件必须全部加载成功——加载失败时静默跳过会让
+    // 用户误以为检查已生效。插件 id 与内置 / 其它插件冲突同样快速失败。
+    let mut plugin_names = Vec::with_capacity(plugins.len());
+    for file in plugins {
+        let plugin = WasmPlugin::from_file(file)?;
+        let manifest = plugin.manifest();
+        plugin_names.push(format!("{} ({})", manifest.name, manifest.id));
+        registry.register(Box::new(PluginChecker::new(plugin)))?;
     }
 
     let history_since = since_days.map(|d| now_secs() - d as i64 * 86_400);
@@ -283,6 +315,7 @@ fn run_scan(path: &Path, options: &ScanOptions) -> Result<bool> {
             warning_count,
             info_count,
             scope.as_deref(),
+            plugin_names.len(),
         );
         return Ok(critical_count > 0);
     }
@@ -300,7 +333,7 @@ fn run_scan(path: &Path, options: &ScanOptions) -> Result<bool> {
     }
 
     if !quiet {
-        print_human(&snap, &report, scope.as_deref(), rules_count);
+        print_human(&snap, &report, scope.as_deref(), rules_count, &plugin_names);
     }
 
     Ok(critical_count > 0)
@@ -329,6 +362,7 @@ fn print_human(
     report: &rb_core::model::report::ScanReport,
     scope: Option<&str>,
     rules_count: usize,
+    plugin_names: &[String],
 ) {
     if let Some(s) = scope {
         println!("  ⚠ {s}");
@@ -336,6 +370,13 @@ fn print_human(
     println!("仓衡 (rb) 仓库摘要: {}", snap.path);
     if rules_count > 0 {
         println!("  自定义规则: {rules_count} 条已启用");
+    }
+    if !plugin_names.is_empty() {
+        println!(
+            "  WASM 插件: {} 个（{}）",
+            plugin_names.len(),
+            plugin_names.join("、")
+        );
     }
     println!("  提交数: {}", snap.commit_count);
     println!(
@@ -419,6 +460,7 @@ fn print_json(
     warning: usize,
     info: usize,
     scope: Option<&str>,
+    plugin_count: usize,
 ) {
     let total_score = report
         .scores
@@ -462,7 +504,7 @@ fn print_json(
     // 内容读取跳过统计：CLI --json 同样如实标注未参与文本检查的文件数。
     let skipped = &report.content_skipped;
     println!(
-        r#"{{"repo":"{}","totalScore":{},"findingCount":{},"critical":{},"warning":{},"info":{},"scope":{},"checkerTimings":[{}],"contentSkipped":{{"oversized":{},"budgetExhausted":{},"binary":{},"readError":{}}},"findings":[{}]}}"#,
+        r#"{{"repo":"{}","totalScore":{},"findingCount":{},"critical":{},"warning":{},"info":{},"scope":{},"pluginCount":{},"checkerTimings":[{}],"contentSkipped":{{"oversized":{},"budgetExhausted":{},"binary":{},"readError":{}}},"findings":[{}]}}"#,
         json_escape(&snap.path),
         total_score,
         report.findings.len(),
@@ -470,6 +512,7 @@ fn print_json(
         warning,
         info,
         scope_json,
+        plugin_count,
         timings_json.join(","),
         skipped.oversized,
         skipped.budget_exhausted,
@@ -562,10 +605,47 @@ fn cmd_ignore(path: &Path) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// `rb plugin <file>`：只读校验 WASM 检查器插件。
+///
+/// 加载语义与扫描时完全一致（无宿主导入、ABI 版本、元数据约束），
+/// 便于插件作者在提交前自检，也便于 CI 对插件产物做门禁。
+fn cmd_plugin(file: &Path) -> ExitCode {
+    match WasmPlugin::from_file(file) {
+        Ok(plugin) => {
+            let manifest = plugin.manifest();
+            let version = if manifest.version.is_empty() {
+                "—"
+            } else {
+                manifest.version.as_str()
+            };
+            println!("插件: {} ({}) v{version}", manifest.name, manifest.id);
+            println!("ABI: v{}", manifest.abi);
+            println!("注册 id: {}", plugin.checker_id());
+            println!("主维度: {:?}", manifest.category);
+            println!("覆盖维度: {:?}", manifest.effective_categories());
+            if !manifest.description.is_empty() {
+                println!("说明: {}", manifest.description);
+            }
+            let plan = serde_json::to_string(&manifest.plan).unwrap_or_else(|_| "[]".to_owned());
+            println!("切片计划: {plan}");
+            println!(
+                "校验通过：可在 `rb scan <path> --plugin {}` 中使用",
+                file.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("插件校验失败: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn usage() -> ExitCode {
     eprintln!("用法: rb scan <path> [选项]");
     eprintln!("      rb scan-url <url> [选项]");
     eprintln!("      rb ignore <path>");
+    eprintln!("      rb plugin <file.wasm>");
     eprintln!();
     eprintln!("选项:");
     eprintln!("  --ci              CI 模式：简洁输出，Critical 存在时退出码 2");
@@ -575,6 +655,7 @@ fn usage() -> ExitCode {
     eprintln!("  --since-days N    只遍历最近 N 天的提交（大仓库提速，默认不限）");
     eprintln!("  --vuln-db FILE    离线漏洞库索引（JSONL）；不指定则不做漏洞匹配");
     eprintln!("  --rules FILE      自定义规则（JSON 数组）；不指定则不启用自定义规则");
+    eprintln!("  --plugin FILE     WASM 检查器插件（可重复）；加载失败即退出码 1");
     eprintln!();
     eprintln!("scan-url 专用:");
     eprintln!("  --depth N         浅克隆深度（默认 1，即只取最新一次提交）");
@@ -587,6 +668,10 @@ fn usage() -> ExitCode {
     eprintln!("退出码（rb ignore）:");
     eprintln!("  0  规则检查通过（或仓库未配置忽略规则）");
     eprintln!("  1  存在「写了却不会生效」的可疑规则 / 读取失败");
+    eprintln!();
+    eprintln!("退出码（rb plugin）:");
+    eprintln!("  0  插件校验通过");
+    eprintln!("  1  WASM / 元数据 / ABI 校验失败");
     ExitCode::from(1)
 }
 

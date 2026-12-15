@@ -62,7 +62,7 @@ cargo run -p rb-core --bin rb scan ./demo-repo
 |---|---|
 | 桌面壳 | Tauri 2（Rust 原生 WebView，零 Electron） |
 | 前端 | Vue 3 + TypeScript + Pinia + Vite 4 |
-| 检查器内核 | Rust（git2 + rayon + serde + thiserror） |
+| 检查器内核 | Rust（git2 + rayon + serde + thiserror + wasmi 插件沙箱） |
 | 通信 | Tauri IPC（invoke 命令 + emit 事件） |
 
 ## 前置环境
@@ -210,6 +210,18 @@ cargo run -p rb-core --bin rb ignore ./demo-repo
 
 打印用户规则条数 + 内置默认条数，并列出「写了却不会生效」的规则（空模式 / 反斜杠 / 重复）；存在可疑规则时退出码为 1，可放进 CI 或 pre-commit。
 
+还可用 WASM 插件扩展检查器（沙箱运行、零宿主导入）：
+
+```bash
+# 只读校验插件 ABI / 元数据
+cargo run -p rb-core --bin rb plugin ./todo-scan.wasm
+
+# 扫描时加载一个或多个插件
+cargo run -p rb-core --bin rb scan ./demo-repo --plugin ./todo-scan.wasm
+```
+
+插件 ABI（`rb_alloc` / `rb_meta` / `rb_check`）、输入输出 JSON 与资源上限见 [`docs/plugins.md`](docs/plugins.md)。`--json` 输出中的 `pluginCount` 表示本次实际加载的插件数。
+
 ## 项目结构
 
 ```
@@ -221,6 +233,7 @@ repo-balance/
 │   │   │   ├── engine/       # 扫描编排（plan → merge → collect → check）
 │   │   │   ├── git/          # git2 只读门面（类型不逃逸）
 │   │   │   ├── model/        # 数据模型（RepoSnapshot/Finding/ScanReport）
+│   │   │   ├── plugin.rs     # WASM 检查器插件沙箱（wasmi / ABI v1 / 资源上限）
 │   │   │   ├── rules.rs      # 自定义规则模型（校验 + 编译为线性时间正则）
 │   │   │   └── bin/rb.rs     # CLI 入口
 │   │   └── build.rs          # Windows advapi32 链接补齐
@@ -249,10 +262,11 @@ repo-balance/
 │   ├── package.json
 │   ├── vite.config.ts
 │   └── vitest.config.ts      # Vitest 配置（node 环境，store 与纯函数单测）
-├── docs/                     # 文档（路线图 / 自定义规则 / 忽略规则 / CI 集成 / 演示 GIF）
+├── docs/                     # 文档（路线图 / 自定义规则 / WASM 插件 / 忽略规则 / CI 集成 / 演示 GIF）
 │   ├── roadmap.md            # 权威路线图（现状盘点 / 阶段目标 / 验收标准）
 │   ├── custom-rules.md       # 自定义规则 JSON 格式与行为口径
 │   ├── ignore-rules.md       # 忽略规则语法、内置默认项与编辑器 / CLI 口径
+│   ├── plugins.md            # WASM 检查器插件 ABI、输入输出格式与资源上限
 │   ├── distribution.md       # 发布与分发手册（更新签名 / 包管理器清单 / Release notes）
 │   └── ci-integration.md     # CI 接入指南
 ├── design/                   # 品牌资产
@@ -268,8 +282,9 @@ repo-balance/
 - **CSP**: `default-src 'self'`（禁止外部资源加载）
 - **权限最小集**: `core:default` + `dialog:allow-open` + `core:event:default`（无 fs/shell）
 - **路径来源**: 仅系统目录选择对话框，无自由文本输入
-- **本地落盘范围**: 除用户主动导出的报告、应用数据目录的 `scan-history.json`（扫描历史）外，仅有一处写入被检查仓库——用户在设置页保存的 `.repobalance-ignore`（忽略规则必须随仓库走，与 `.gitignore` 同理）；不触碰 git 对象库与提交历史
+- **本地落盘范围**: 除用户主动导出的报告、应用数据目录的 `scan-history.json`（扫描历史）与 `plugins/`（用户显式导入的 WASM 检查器插件）外，仅有一处写入被检查仓库——用户在设置页保存的 `.repobalance-ignore`（忽略规则必须随仓库走，与 `.gitignore` 同理）；不触碰 git 对象库与提交历史
 - **默认不联网**: 体检、评分、历史、导出与漏洞库导入全程不发起网络请求；唯一的出站行为是设置页手动的「检查更新」（默认关闭，可开启启动时自动检查），不携带任何仓库内容或设备标识
+- **插件沙箱**: WASM 检查器在 wasmi 解释器中运行，**禁止任何宿主导入**（无文件系统 / 网络 / 环境变量入口），并受燃料、内存与输出上限约束；插件加载失败在扫描启动前明确报错，不会静默跳过
 - **更新验签**: 更新包由发布流水线的 minisign 私钥签名、公钥内置，签名缺失或不匹配一律拒绝安装
 - **evidence 掩码**: 证据在 rb-core 构造时掩码，导出/IPC 不复原
 - **rb-core 零 tauri 依赖**: 内核可独立编译为 CLI，不耦合 UI 框架
@@ -297,6 +312,7 @@ repo-balance/
 - [x] **大仓库性能闸门**：历史遍历支持「最多 N 个提交」/「最近 N 天」（CLI `--max-commits` / `--since-days`，GUI「历史范围」），受限扫描在 CLI、报告页与导出中如实标注
 - [x] **扫描规模预估**：连接页展示提交数 / 文件数 / 体积与预计耗时（对象数与耗时为采样外推的粗估），大仓库给出建议限制并支持一键应用
 - [x] **自定义规则**：以 JSON 定义「正则 + 路径 glob + 严重度 + 维度 + 话术」，把团队自有规约变成可复现结论；GUI 表单管理 + JSON 导入导出，CLI `--rules FILE`；正则线性时间匹配，命中样本掩码，单规则 50 文件上限并如实提示截断（格式见 [`docs/custom-rules.md`](docs/custom-rules.md)）
+- [x] **WASM 检查器插件**：第三方检查器以 wasmi 沙箱运行，**零宿主导入**（无法访问文件系统 / 网络 / 环境变量），受 50M 指令燃料、64 MiB 内存、8 MiB 输出与 1000 条结论上限约束；ABI v1 以 JSON 进出（`rb_alloc` / `rb_meta` / `rb_check`），插件结论统一加 `plugin.<id>.` 命名空间；CLI `--plugin FILE` + `rb plugin FILE` 校验，设置页可导入 / 查看 / 移除（存于本机应用数据目录，不写入被检查仓库）；加载失败在扫描启动前明确报错（ABI 与格式见 [`docs/plugins.md`](docs/plugins.md)）
 - [x] **远程仓库体检**：输入 URL 浅克隆到临时目录（`TempDir` RAII 自动清理）后复用本地扫描管线，报告路径以 URL 为准；CLI `rb scan-url <url> [--depth N]`，GUI 连接页支持远程 URL 直扫。HTTPS 地址开箱可用；`git@host:` 依赖 git 配置的 `insteadOf` 改写，`ssh://` 未启用（会给出改用 HTTPS 的提示）
 - [x] **健康度趋势分析**：历史页按仓库绘制「总分 + 五维」折线（内联 SVG，无图表依赖）；N/A 维度断线不插值、图例可隐藏曲线、单点 tooltip 标注时间与取值
 - [x] **多仓库批量体检**：一次多选目录形成串行队列，单仓失败不中断整批；汇总对比看板展示整批进度、每仓总分 / 问题数 / 严重数 / 用时并按总分排序，平均分只统计已完成仓库；完成仓库写入历史，可跳回报告页

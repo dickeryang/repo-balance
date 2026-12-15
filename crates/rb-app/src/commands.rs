@@ -7,7 +7,7 @@
 //! 本模块不含业务逻辑：阈值换算、规则校验、漏洞库校验等口径都在 rb-core
 //! 或纯函数中（便于单测），命令层只做「取参数 → 调内核 → 回结果」。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tauri::{Emitter, Manager, State};
@@ -15,13 +15,14 @@ use tauri_plugin_dialog::DialogExt;
 use tokio::sync::oneshot;
 
 use crate::dto::{
-    CustomRuleDto, IgnoreCheckDto, RepoSnapshotDto, ScaleEstimateDto, ScanReportDto,
+    CustomRuleDto, IgnoreCheckDto, PluginInfoDto, RepoSnapshotDto, ScaleEstimateDto, ScanReportDto,
     VulnIndexInfoDto,
 };
 use crate::error::map_error;
 use crate::state::ScanState;
 use rb_core::model::slice_meta::FileMeta;
 use rb_core::model::vuln::VulnIndex;
+use rb_core::plugin::{PluginChecker, WasmPlugin};
 use rb_core::rules::{self, CustomRule};
 
 /// 扫描历史文件名（存放于应用数据目录）。
@@ -29,6 +30,13 @@ const HISTORY_FILE_NAME: &str = "scan-history.json";
 
 /// 离线漏洞库索引文件名（存放于应用数据目录；缺失即不做漏洞匹配）。
 const VULN_INDEX_FILE_NAME: &str = "vuln-index.jsonl";
+
+/// WASM 插件存放目录（应用数据目录下的子目录）。
+const PLUGIN_DIR_NAME: &str = "plugins";
+
+/// 单个插件文件的体积上限：WASM 检查器应远小于此值；超限直接拒绝，
+/// 避免把超大模块读入内存后再交给 wasmparser 编译。
+const MAX_PLUGIN_BYTES: u64 = 32 * 1024 * 1024;
 
 /// 忽略规则文件名（位于**被检查仓库**根目录，与 rb-core 同源定义）。
 const IGNORE_FILE_NAME: &str = rb_core::ignore::IGNORE_FILE_NAME;
@@ -204,6 +212,10 @@ async fn launch_scan(
         rules::compile_rules(&rules).map_err(|e| e.to_string())?
     };
 
+    // 插件与内置检查器在启动扫描前一次性装配：任何插件无法加载（文件损坏 /
+    // 元数据非法 / id 冲突）都快速失败，而不是让用户以为它已参与体检。
+    let registry = build_registry(&app, &cfg, compiled_rules)?;
+
     // 领取扫描权：拿到本代代际号与专属取消标志，拒绝并发扫描。
     // 代际号回传给前端，后续取消必须带上它，避免旧代取消误伤下一轮。
     let (generation, cancel_flag) = state.begin_scan()?;
@@ -222,35 +234,6 @@ async fn launch_scan(
             let progress_cb = move |p: rb_core::engine::scan::ScanProgress| {
                 let _ = app_for_progress.emit("scan-progress", progress_payload(p));
             };
-            // 按启用列表注册检查器（空列表表示全部启用）。
-            let mut registry = rb_core::checker::CheckerRegistry::new();
-            let enable_all = cfg.enabled_checkers.is_empty();
-            let enabled = |id: &str| enable_all || cfg.enabled_checkers.iter().any(|e| e == id);
-            if enabled("big-files") {
-                let _ = registry.register(Box::new(rb_core::checker::BigFilesChecker));
-            }
-            if enabled("secrets") {
-                let _ = registry.register(Box::new(rb_core::checker::SecretsChecker));
-            }
-            if enabled("conflict-markers") {
-                let _ = registry.register(Box::new(rb_core::checker::ConflictMarkersChecker));
-            }
-            if enabled("zombie-branches") {
-                let _ = registry.register(Box::new(rb_core::checker::ZombieBranchesChecker));
-            }
-            if enabled("commit-habits") {
-                let _ = registry.register(Box::new(rb_core::checker::CommitHabitsChecker));
-            }
-            if enabled("deps-health") {
-                let _ = registry.register(Box::new(rb_core::checker::DepsHealthChecker));
-            }
-            // 自定义规则检查器由「是否有规则」驱动（不提供独立开关）：无规则时
-            // 注册它会把没有任何规则的维度错误标记为已覆盖（假满分）。
-            if !compiled_rules.is_empty() {
-                let _ = registry.register(Box::new(
-                    rb_core::checker::CustomRulesChecker::from_compiled(compiled_rules),
-                ));
-            }
             let mut core_config = cfg.to_core_config(now_secs());
             // 漏洞库在壳层载入（rb-core 不做文件 I/O）；缺失/损坏时静默降级为
             // 「不做漏洞匹配」，不因可选增强失败而中断扫描。
@@ -309,6 +292,251 @@ async fn launch_scan(
         }
     });
     Ok(generation)
+}
+
+/// 装配本次扫描的检查器注册表。
+///
+/// 内置检查器按前端启用列表注册（空列表 = 全部启用）；自定义规则由
+/// 「是否有规则」驱动；WASM 插件只要存在于插件目录就参与——插件无法加载时
+/// 直接返回错误，扫描不会带着「看起来启用了、实际没跑」的状态开始。
+fn build_registry(
+    app: &tauri::AppHandle,
+    cfg: &crate::dto::ScanConfigDto,
+    compiled_rules: Vec<rules::CompiledRule>,
+) -> Result<rb_core::checker::CheckerRegistry, String> {
+    use rb_core::checker::{
+        BigFilesChecker, CheckerRegistry, CommitHabitsChecker, ConflictMarkersChecker,
+        CustomRulesChecker, DepsHealthChecker, SecretsChecker, ZombieBranchesChecker,
+    };
+
+    let mut registry = CheckerRegistry::new();
+    let enable_all = cfg.enabled_checkers.is_empty();
+    let enabled = |id: &str| enable_all || cfg.enabled_checkers.iter().any(|e| e == id);
+
+    if enabled("big-files") {
+        registry
+            .register(Box::new(BigFilesChecker))
+            .map_err(|e| e.to_string())?;
+    }
+    if enabled("secrets") {
+        registry
+            .register(Box::new(SecretsChecker))
+            .map_err(|e| e.to_string())?;
+    }
+    if enabled("conflict-markers") {
+        registry
+            .register(Box::new(ConflictMarkersChecker))
+            .map_err(|e| e.to_string())?;
+    }
+    if enabled("zombie-branches") {
+        registry
+            .register(Box::new(ZombieBranchesChecker))
+            .map_err(|e| e.to_string())?;
+    }
+    if enabled("commit-habits") {
+        registry
+            .register(Box::new(CommitHabitsChecker))
+            .map_err(|e| e.to_string())?;
+    }
+    if enabled("deps-health") {
+        registry
+            .register(Box::new(DepsHealthChecker))
+            .map_err(|e| e.to_string())?;
+    }
+    // 无规则不注册：否则会把「没有任何规则的维度」错误标记为已覆盖（假满分）。
+    if !compiled_rules.is_empty() {
+        registry
+            .register(Box::new(CustomRulesChecker::from_compiled(compiled_rules)))
+            .map_err(|e| e.to_string())?;
+    }
+
+    // WASM 插件：目录内的文件都是用户显式导入的，任何加载失败都快速失败。
+    let dir = plugins_dir(app)?;
+    for file in plugin_files(&dir)? {
+        let plugin = load_plugin_file(&file)?;
+        registry
+            .register(Box::new(PluginChecker::new(plugin)))
+            .map_err(|e| format!("注册插件 {} 失败: {e}", file.display()))?;
+    }
+
+    Ok(registry)
+}
+
+/// 插件目录（应用数据目录下 `plugins/`）；不存在时创建。
+fn plugins_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("无法定位应用数据目录: {e}"))?
+        .join(PLUGIN_DIR_NAME);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建插件目录失败: {e}"))?;
+    Ok(dir)
+}
+
+/// 列出插件目录内的 `.wasm` 文件（按文件名排序，保证展示与注册顺序稳定）。
+fn plugin_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("读取插件目录失败: {e}")),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("读取插件目录失败: {e}"))?;
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("wasm") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// 读取并校验单个插件文件（体积上限在读入前判定）。
+fn load_plugin_file(path: &Path) -> Result<WasmPlugin, String> {
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("读取插件 {} 失败: {e}", path.display()))?;
+    if meta.len() > MAX_PLUGIN_BYTES {
+        return Err(format!(
+            "插件 {} 体积 {} 字节，超过上限 {} 字节",
+            path.display(),
+            meta.len(),
+            MAX_PLUGIN_BYTES
+        ));
+    }
+    WasmPlugin::from_file(path).map_err(|e| e.to_string())
+}
+
+/// 构造插件展示信息：加载失败同样返回条目，由设置页显示原因。
+fn plugin_info(path: &Path) -> PluginInfoDto {
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("?")
+        .to_owned();
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("?")
+        .to_owned();
+    let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    match load_plugin_file(path) {
+        Ok(plugin) => {
+            let manifest = plugin.manifest();
+            PluginInfoDto {
+                id: manifest.id.clone(),
+                name: manifest.name.clone(),
+                version: manifest.version.clone(),
+                description: manifest.description.clone(),
+                categories: manifest.effective_categories(),
+                file_name,
+                bytes,
+                error: None,
+            }
+        }
+        Err(error) => PluginInfoDto {
+            id: stem.clone(),
+            name: stem,
+            version: String::new(),
+            description: String::new(),
+            categories: Vec::new(),
+            file_name,
+            bytes,
+            error: Some(error),
+        },
+    }
+}
+
+/// 列出已导入的检查器插件（含加载失败的文件与原因）。
+#[tauri::command]
+pub async fn list_plugins(app: tauri::AppHandle) -> Result<Vec<PluginInfoDto>, String> {
+    let dir = plugins_dir(&app)?;
+    Ok(plugin_files(&dir)?
+        .iter()
+        .map(|path| plugin_info(path))
+        .collect())
+}
+
+/// 导入插件：文件对话框选 `.wasm` → 校验 ABI / 元数据 → 原子写入插件目录。
+///
+/// 文件名统一规范为 `<插件 id>.wasm`：同一 id 重复导入即覆盖，避免目录里
+/// 出现多份同 id 插件导致注册冲突。用户取消返回 `None`。
+#[tauri::command]
+pub async fn import_plugin(app: tauri::AppHandle) -> Result<Option<PluginInfoDto>, String> {
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .add_filter("WASM", &["wasm"])
+        .pick_file(move |path| {
+            let _ = tx.send(path);
+        });
+
+    let result = rx.await.map_err(|e| e.to_string())?;
+    let Some(path) = result else {
+        return Ok(None); // 用户取消
+    };
+    let source = path
+        .as_path()
+        .ok_or_else(|| "无效的插件文件路径".to_owned())?
+        .to_path_buf();
+
+    let meta = std::fs::metadata(&source).map_err(|e| format!("读取插件文件失败: {e}"))?;
+    if meta.len() > MAX_PLUGIN_BYTES {
+        return Err(format!(
+            "插件体积 {} 字节，超过上限 {} 字节",
+            meta.len(),
+            MAX_PLUGIN_BYTES
+        ));
+    }
+    let bytes = std::fs::read(&source).map_err(|e| format!("读取插件文件失败: {e}"))?;
+    let plugin = WasmPlugin::from_bytes(&bytes).map_err(|e| e.to_string())?;
+    let id = plugin.manifest().id.clone();
+
+    let dir = plugins_dir(&app)?;
+    let target = dir.join(format!("{id}.wasm"));
+    // 原子写：先写临时文件再 rename，避免半截 WASM 留在插件目录里。
+    let tmp = dir.join(format!(".{id}.wasm.tmp"));
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("写入插件失败: {e}"))?;
+    if let Err(first) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        // Windows 不允许 rename 覆盖已存在文件：显式替换后重试。
+        if target.exists() {
+            std::fs::remove_file(&target).map_err(|e| format!("替换旧插件失败: {e}"))?;
+            std::fs::write(&tmp, &bytes).map_err(|e| format!("写入插件失败: {e}"))?;
+            std::fs::rename(&tmp, &target).map_err(|e| format!("保存插件失败: {e}"))?;
+        } else {
+            return Err(format!("保存插件失败: {first}"));
+        }
+    }
+    Ok(Some(plugin_info(&target)))
+}
+
+/// 移除已导入的插件（按插件目录内的文件名定位）。
+#[tauri::command]
+pub async fn remove_plugin(app: tauri::AppHandle, file_name: String) -> Result<(), String> {
+    if !valid_plugin_file_name(&file_name) {
+        return Err("非法的插件文件名".to_owned());
+    }
+    let dir = plugins_dir(&app)?;
+    let target = dir.join(&file_name);
+    match std::fs::remove_file(&target) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(format!("插件 {file_name} 不存在"))
+        }
+        Err(e) => Err(format!("移除插件失败: {e}")),
+    }
+}
+
+/// 插件文件名校验：只接受单个路径段 + `.wasm` 扩展名。
+///
+/// 前端回传的是列表里的文件名，这里仍按不可信输入处理，拒绝 `../x.wasm`、
+/// 绝对路径、隐藏文件等穿越 / 误删形态。
+fn valid_plugin_file_name(file_name: &str) -> bool {
+    let path = Path::new(file_name);
+    path.components().count() == 1
+        && path.extension().and_then(|s| s.to_str()) == Some("wasm")
+        && !file_name.starts_with('.')
 }
 
 /// 载入离线漏洞库索引（应用数据目录下 `vuln-index.jsonl`）。
@@ -1151,8 +1379,9 @@ footer {{ color:#8b95ab; font-size:12px; text-align:center; margin-top:32px; }}
 #[allow(non_snake_case)]
 mod tests {
     use super::{
-        custom_rules_json, scope_note_of, summarize_ignore, validate_history_json,
-        validate_vuln_index, IGNORE_SAMPLE_LIMIT,
+        custom_rules_json, plugin_files, plugin_info, scope_note_of, summarize_ignore,
+        valid_plugin_file_name, validate_history_json, validate_vuln_index, IGNORE_SAMPLE_LIMIT,
+        MAX_PLUGIN_BYTES,
     };
     use crate::dto::{CustomRuleDto, ScanConfigDto};
     use rb_core::model::finding::{Category, Severity};
@@ -1524,5 +1753,65 @@ mod tests {
             rb_core::ignore::IgnoreLintKind::Backslash
         );
         assert_eq!(dto.ignored_count, 0, "反斜杠规则不匹配任何文件");
+    }
+
+    /// 插件目录只收 `.wasm` 普通文件，且返回顺序稳定（按路径排序）。
+    #[test]
+    fn 插件目录_只列wasm并按文件名排序() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("b.wasm"), b"x").unwrap();
+        std::fs::write(dir.path().join("a.wasm"), b"x").unwrap();
+        std::fs::write(dir.path().join("readme.txt"), b"x").unwrap();
+        std::fs::create_dir(dir.path().join("nested.wasm")).unwrap();
+        let files = plugin_files(dir.path()).unwrap();
+        let names: Vec<String> = files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["a.wasm", "b.wasm"]);
+    }
+
+    /// 非法 WASM 仍以条目形式返回，并携带可展示的错误原因（不静默消失）。
+    #[test]
+    fn 插件信息_非法wasm返回错误原因() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.wasm");
+        std::fs::write(&path, b"not a wasm module").unwrap();
+        let info = plugin_info(&path);
+        assert_eq!(info.id, "broken");
+        assert_eq!(info.name, "broken");
+        assert_eq!(info.file_name, "broken.wasm");
+        assert!(info.error.is_some(), "非法插件必须暴露错误");
+    }
+
+    /// 超过体积上限的插件在解析前即被拒绝（避免把超大文件读入内存）。
+    #[test]
+    fn 插件信息_超大文件在解析前拒绝() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge.wasm");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_PLUGIN_BYTES + 1).unwrap();
+        let info = plugin_info(&path);
+        let error = info.error.unwrap_or_default();
+        assert!(error.contains("超过上限"), "{error}");
+    }
+
+    /// 移除接口只接受单段 `.wasm` 文件名，拒绝路径穿越与隐藏文件。
+    #[test]
+    fn 插件文件名_拒绝路径穿越() {
+        for valid in ["demo.wasm", "todo-scan.wasm"] {
+            assert!(valid_plugin_file_name(valid), "{valid} 应被接受");
+        }
+        for invalid in [
+            "../demo.wasm",
+            "a/b.wasm",
+            "/tmp/demo.wasm",
+            ".hidden.wasm",
+            "demo.txt",
+            "demo",
+            "",
+        ] {
+            assert!(!valid_plugin_file_name(invalid), "{invalid} 应被拒绝");
+        }
     }
 }
