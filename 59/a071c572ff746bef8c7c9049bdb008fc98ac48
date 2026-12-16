@@ -1,0 +1,162 @@
+crates/rb-core/src/git/repo.rs
+  s_6f1dfc5af74837::t_d6147485420ae4 323-345,350-352,658-689,721,952,983,1002,1030,1033-1036
+  s_6f1dfc5af74837::t_dc2f8fe99d8b9d 236-252,257-259
+  s_6f1dfc5af74837::t_25c70e71da5799 233-235,279
+  s_6f1dfc5af74837::t_6785ef3cd87b79 1446-1517
+crates/rb-core/src/engine/scan.rs
+  s_6f1dfc5af74837::t_ab206b27fffb6a 226,234,253,257
+  s_6f1dfc5af74837::t_aa3edb6946a5e2 285,290,303-305,321-323
+  s_6f1dfc5af74837::t_07235ceb5f9a48 128-142,144-165,170-177
+  s_6f1dfc5af74837::t_1b9e5af700eb6e 582
+  s_6f1dfc5af74837::t_160b52f5ae4137 143
+docs/distribution.md
+  s_6f1dfc5af74837::t_06e3e8a59cc309 110
+ui/src/stores/scan.test.ts
+  s_6f1dfc5af74837::t_61d15385b13976 649
+  s_6f1dfc5af74837::t_b919ff1fde53b7 706,716,718,720-778
+  s_6f1dfc5af74837::t_3308e3f19fccbc 779-851
+  s_6f1dfc5af74837::t_9a64e0bb2c3053 559-560
+  s_6f1dfc5af74837::t_ad6a1ddb27869e 15,45,47,52,60,74-76,191,195
+  s_6f1dfc5af74837::t_b05d4383c2b2d1 234-250
+  s_6f1dfc5af74837::t_9be9ab9ee3734b 172-173,176
+crates/rb-core/src/git/clone.rs
+  s_6f1dfc5af74837::t_789b58aeb5565b 6,17-18,29-39,51-54,63-65,76-78
+crates/rb-core/src/checker/mod.rs
+  s_6f1dfc5af74837::t_d097b637367cf2 61-68
+crates/rb-core/src/git/mod.rs
+  s_6f1dfc5af74837::t_cb6102fb751e1c 6
+crates/rb-app/src/state.rs
+  s_6f1dfc5af74837::t_be762249233b0a 38-42,46-52,134-148
+  s_6f1dfc5af74837::t_9492b4477f7bb4 149-150
+ui/src/ipc/events.ts
+  s_6f1dfc5af74837::t_e00c2adb467f6d 2,4-5,16-17
+Cargo.toml
+  s_6f1dfc5af74837::t_6ffc940a853db1 24
+action.yml
+  s_6f1dfc5af74837::t_633a1b0bf45f9a 15,98-107
+crates/rb-app/src/commands.rs
+  s_6f1dfc5af74837::t_f3e4419c1c0dbc 109
+  s_6f1dfc5af74837::t_4b14fe74cd55d2 265-271
+  s_6f1dfc5af74837::t_a3eeee0349aac4 1894-1928,1930-1939
+  s_6f1dfc5af74837::t_19b04a68305037 1929
+  s_6f1dfc5af74837::t_6970c82f48a216 401-412,422-434,441,443,446-448,451-452,455,457-467
+  s_6f1dfc5af74837::t_07cde4ba6cf59b 5,158
+  s_6f1dfc5af74837::t_d5691797348026 514-520,546-556,559-560,563-571,575-606
+  s_6f1dfc5af74837::t_a77eff14f3b09c 1075,1106-1108,1112-1115,1121-1124,1126-1129,1131,1134,1137-1141,1150-1152,1164,1166,1168-1173,1179-1245
+  s_6f1dfc5af74837::t_95407d000a0c60 2170-2268
+  s_6f1dfc5af74837::t_edec1f0985cfbc 1567-1569,1575-1676,1681-1700,1705-1713
+  s_6f1dfc5af74837::t_1926ce6d1b503c 10,220-227,329
+  s_6f1dfc5af74837::t_25c70e71da5799 445,456,1677-1680,1701-1704
+  s_6f1dfc5af74837::t_14d4c0e3a5d4c8 108,112,245,300-304,307-310,313-316
+  s_6f1dfc5af74837::t_ac5ad088063eb6 380,384
+  s_6f1dfc5af74837::t_a4c41a35a787c1 1246,1714
+ui/src/stores/scan.ts
+  s_6f1dfc5af74837::t_e1a2e01e13fc64 417,421-486,490,492-496,499,502-506,510,512-516
+  s_6f1dfc5af74837::t_b003aeb223a796 554,560,564,597,621,655
+  s_6f1dfc5af74837::t_66adffa11c9662 169-170
+  s_6f1dfc5af74837::t_1603d4d661708f 132-133,164-165,175-178,522-553,555-556,558-559,561,563,565-567,569-578,581-582,585-587,589-592,594-596,598-599,616-618,622-630,651-652,656-664,668-674
+  s_6f1dfc5af74837::t_432d28c86126e1 742-748,754-757,762-763,769-775,872-873,875,878,881-888,890-893,910,912
+  s_6f1dfc5af74837::t_f7ed871582e9f6 166-168,171-174,557,562,568,579-580,583-584,588
+  s_6f1dfc5af74837::t_c02c2df54e0409 29,32-37,41-55
+  s_6f1dfc5af74837::t_69c81674e6e9c5 593,889
+  s_6f1dfc5af74837::t_98d75f207abdbb 401-403
+crates/rb-core/src/model/slice_meta.rs
+  s_6f1dfc5af74837::t_24473a298a6299 2,107-110
+crates/rb-core/src/checker/plan.rs
+  s_6f1dfc5af74837::t_e464f14d412e46 41-43,45-46
+.github/workflows/build-desktop.yml
+  s_6f1dfc5af74837::t_1b920f74789a15 64,149-172
+.github/workflows/repo-balance.yml
+  s_6f1dfc5af74837::t_f9e1248d050270 21
+SECURITY.md
+  s_6f1dfc5af74837::t_cfed6c4ddf3eac 53
+  s_6f1dfc5af74837::t_50d9ba556a6b90 59,61-66,72
+crates/rb-app/src/error.rs
+  s_6f1dfc5af74837::t_164d2f80cea635 24
+docs/ci-integration.md
+  s_6f1dfc5af74837::t_bccf11305a9e43 156-159
+  s_6f1dfc5af74837::t_24d49753ddf90e 231,234-236
+  s_6f1dfc5af74837::t_6707754112a0a9 208-211,213,216
+  s_6f1dfc5af74837::t_e5c8edbc46c1d4 237
+crates/rb-app/src/dto.rs
+  s_6f1dfc5af74837::t_80aa15b108789f 618-632
+  s_6f1dfc5af74837::t_ff34d49ea36417 359-360
+  s_6f1dfc5af74837::t_1f50660d4165ce 247-253
+SUPPORT.md
+  s_6f1dfc5af74837::t_8b6bc4ac9cf750 18
+ui/src/types/models.ts
+  s_6f1dfc5af74837::t_31e515323e15df 127,129-140
+  s_6f1dfc5af74837::t_be52cd4115cf73 128
+crates/rb-core/src/plugin.rs
+  s_6f1dfc5af74837::t_bf0a69facf6b68 54-68,155-157,168-170,176-177,179-182,185,189,200,203-217,309-310,313
+  s_6f1dfc5af74837::t_c7db751ff754f9 515-529,535,569-576,580-582,589,594-598
+  s_6f1dfc5af74837::t_25c70e71da5799 590-593,599,1330-1331,1346-1349,1366,1380-1387,1404-1406,1410-1412
+  s_6f1dfc5af74837::t_0c01392c5f9f16 686,689
+  s_6f1dfc5af74837::t_b82bb1e440cbea 880-891,920-933
+  s_6f1dfc5af74837::t_ea1b76fd29bce7 600,1136,1138-1166,1187-1191,1252-1329,1332-1345,1350-1365,1367-1379,1388-1403,1407-1409,1413-1428
+  s_6f1dfc5af74837::t_1159784fc396d7 627-640
+  s_6f1dfc5af74837::t_c4d951ee49f959 879
+SECURITY_EN.md
+  s_6f1dfc5af74837::t_d12b9ea0e147a8 57,59-65,73-74
+  s_6f1dfc5af74837::t_1d72d9a3029b0a 51
+crates/rb-core/src/checker/secrets.rs
+  s_6f1dfc5af74837::t_1b9e5af700eb6e 474
+docs/roadmap.md
+  s_6f1dfc5af74837::t_b31b663649ecb3 217-218,220-223
+  s_6f1dfc5af74837::t_16618f8716393b 29
+  s_6f1dfc5af74837::t_f0b87e60dac66c 109
+  s_6f1dfc5af74837::t_ad1e2985f3a6ea 51
+crates/rb-core/src/error.rs
+  s_6f1dfc5af74837::t_db813379e7f66b 37-40
+crates/rb-core/src/checker/custom_rules.rs
+  s_6f1dfc5af74837::t_1b9e5af700eb6e 235
+docs/custom-rules.md
+  s_6f1dfc5af74837::t_5b9e5b7f99a678 63
+  s_6f1dfc5af74837::t_62e00e1348bf70 47,56-57
+  s_6f1dfc5af74837::t_5744cec71a1c9e 58
+README_EN.md
+  s_6f1dfc5af74837::t_ad1e2985f3a6ea 333
+  s_6f1dfc5af74837::t_411f2b2ecfe697 286
+  s_6f1dfc5af74837::t_23ab1b9980d0e6 289
+README.md
+  s_6f1dfc5af74837::t_ab0cfe3d138ee3 289
+  s_6f1dfc5af74837::t_ad1e2985f3a6ea 319
+  s_6f1dfc5af74837::t_48abfbaccf35e0 286
+docs/plugins.md
+  s_6f1dfc5af74837::t_ff271fe5d9f1e0 217-219
+crates/rb-core/src/bin/rb.rs
+  s_6f1dfc5af74837::t_8ddba88a5eac5a 50-51,181,189,227-230,243-246,297-300
+ci/atomgit-pipeline.yml
+  s_6f1dfc5af74837::t_68fe5f1bfd66ed 33-37,39
+CHANGELOG.md
+  s_6f1dfc5af74837::t_0740cd17237efc 14,16-18,22-29
+crates/rb-core/src/checker/conflict_markers.rs
+  s_6f1dfc5af74837::t_1b9e5af700eb6e 349
+docs/ignore-rules.md
+  s_6f1dfc5af74837::t_76023fdd461fd1 75
+crates/rb-app/src/report_pdf.rs
+  s_6f1dfc5af74837::t_6ad9a823c6567a 187,201,244,246,254-260,265,271-275,358
+  s_6f1dfc5af74837::t_e5c18b9c2ef64e 665
+  s_6f1dfc5af74837::t_237e9f1b3078c8 423-425
+  s_6f1dfc5af74837::t_4129e26215764d 493-500,642-664,666-681,683-696
+  s_6f1dfc5af74837::t_25c70e71da5799 682
+  s_6f1dfc5af74837::t_3a55a43fffc08d 697
+crates/rb-core/src/checker/context.rs
+  s_6f1dfc5af74837::t_9c9c195e6afdc3 71
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "59a071c572ff746bef8c7c9049bdb008fc98ac48",
+  "prompts": {},
+  "sessions": {
+    "s_6f1dfc5af74837": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d80e9e279ffeqskREFV75Y6S1m",
+        "model": "deepseek-v4.1-flash-free"
+      },
+      "human_author": "dickeryang <dickeryang@foxmail.com>"
+    }
+  }
+}
