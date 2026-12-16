@@ -244,7 +244,13 @@ impl ScanConfigDto {
             } else {
                 self.big_file_threshold
             },
-            zombie_branch_days: self.zombie_branch_days,
+            // 0 值归一化为默认 90 天：阈值为 0 会让所有早于最新提交的非当前
+            // 分支都被判成僵尸分支（与 big_file_threshold / 时间窗的 0 值口径一致）。
+            zombie_branch_days: if self.zombie_branch_days == 0 {
+                default_zombie_branch_days()
+            } else {
+                self.zombie_branch_days
+            },
             max_commits: self.max_commits.filter(|n| *n > 0),
             // 漏洞库由壳层在命令层注入（见 commands.rs），DTO 不参与传输。
             vuln_index: None,
@@ -350,8 +356,8 @@ pub struct ScanReportDto {
     pub cancelled: bool,
     /// 历史范围受限时的告知文案；全量扫描为 `None`。
     ///
-    /// 由命令层按当次扫描配置生成，报告页与导出（MD/HTML）均需如实标注，
-    /// 避免「受限结论」被误读为「全量结论」。
+    /// 由命令层按当次扫描配置生成，报告页与各格式导出（MD / HTML / PDF / JSON）
+    /// 均需如实标注，避免「受限结论」被误读为「全量结论」。
     #[serde(default)]
     pub scope_note: Option<String>,
     /// 内容读取受限而未参与文本检查的文件（分原因），避免「未扫描」静默。
@@ -607,6 +613,21 @@ mod tests {
             ..ScanConfigDto::default()
         };
         assert_eq!(custom.to_core_config(0).big_file_threshold, 2_048);
+    }
+
+    /// 僵尸分支阈值 0 归一化为默认 90 天（0 会把所有旧分支判成僵尸）。
+    #[test]
+    fn to_core_config_僵尸分支阈值0回退默认() {
+        let zero = ScanConfigDto {
+            zombie_branch_days: 0,
+            ..ScanConfigDto::default()
+        };
+        assert_eq!(zero.to_core_config(0).zombie_branch_days, 90);
+        let custom = ScanConfigDto {
+            zombie_branch_days: 30,
+            ..ScanConfigDto::default()
+        };
+        assert_eq!(custom.to_core_config(0).zombie_branch_days, 30);
     }
 
     /// ScanConfigDto 默认启用全部六个检查器、僵尸分支阈值 90 天、历史不限。

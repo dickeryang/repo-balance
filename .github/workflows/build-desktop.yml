@@ -61,7 +61,7 @@ jobs:
       - name: Rust 缓存
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: crates
+          workspaces: .
 
       - name: 安装前端依赖
         run: npm install
@@ -146,6 +146,30 @@ jobs:
       # 官方 GitHub Action（action.yml）消费的 CLI 产物：与桌面应用同一次构建
       # 产出，三平台统一 tar.gz。Linux 产物在 ubuntu-22.04 上链接（glibc ≥ 2.35
       # 可运行），macOS 为 universal 双架构。
+      #
+      # tauri-action 在 crates/rb-app 下以 `--bins` 构建，只会产出该 crate 的
+      # 桌面二进制，不会构建 rb-core 的 `[[bin]] rb`；因此这里显式补建 CLI。
+      - name: 构建 CLI 二进制
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS" in
+            macOS)
+              cargo build --release -p rb-core --bin rb --target aarch64-apple-darwin
+              cargo build --release -p rb-core --bin rb --target x86_64-apple-darwin
+              mkdir -p target/universal-apple-darwin/release
+              lipo -create \
+                target/aarch64-apple-darwin/release/rb \
+                target/x86_64-apple-darwin/release/rb \
+                -output target/universal-apple-darwin/release/rb
+              ;;
+            Linux|Windows)
+              cargo build --release -p rb-core --bin rb
+              ;;
+            *) echo "::error::未知 RUNNER_OS: $RUNNER_OS"; exit 1 ;;
+          esac
+
       - name: 打包 CLI 产物
         if: github.ref_type == 'tag'
         shell: bash

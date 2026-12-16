@@ -18,11 +18,10 @@ jobs:
       - name: 缓存 Cargo
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: crates
+          workspaces: .
 
       - name: 构建 rb CLI
         run: cargo build --release -p rb-core
-        working-directory: crates
 
       - name: 运行仓衡体检
         run: target/release/rb scan . --ci

@@ -21,6 +21,7 @@ pub fn map_error(e: RbError) -> String {
         RbError::InvalidRule(msg) => format!("自定义规则无效: {msg}"),
         // 插件错误可能携带本机插件路径，不回显原文；设置页会列出具体文件的失败原因。
         RbError::Plugin(_) => "WASM 插件加载失败，请在设置页检查插件文件".to_owned(),
+        RbError::Cancelled => "扫描已取消".to_owned(),
     }
 }
 

@@ -184,7 +184,7 @@ fn report_to_typst(report: &ScanReportDto, family: &str) -> String {
     s.push_str("#set par(justify: true, leading: 0.62em)\n");
     s.push_str(&format!(
         "#set document(title: \"仓衡扫描报告 · {}\", author: \"RepoBalance\")\n",
-        breakable(&esc(&report.repo_path))
+        esc(&report.repo_path)
     ));
 
     // 严重度配色（与界面主题一致的打印友好版）与文案
@@ -198,7 +198,7 @@ fn report_to_typst(report: &ScanReportDto, family: &str) -> String {
             "  (severity: \"{}\", id: \"{}\", category: \"{}\", title: \"{}\", \
              evidence: \"{}\", suggestion: \"{}\"),\n",
             esc(severity_key(&f.severity)),
-            breakable(&esc(&f.id)),
+            esc(&f.id),
             esc(category_cn(&f.category)),
             breakable(&esc(&f.title)),
             breakable(&esc(&f.evidence)),
@@ -241,9 +241,9 @@ fn report_to_typst(report: &ScanReportDto, family: &str) -> String {
             ")\n",
             "#v(2mm)\n"
         ),
-        breakable(&esc(&report.repo_path)),
+        esc(&report.repo_path),
         fmt_utc(report.started_at),
-        esc(&report.engine_version),
+        typst_str(&report.engine_version),
         report.duration_ms,
         match total {
             Some(t) => format!("{t} / 100"),
@@ -251,17 +251,28 @@ fn report_to_typst(report: &ScanReportDto, family: &str) -> String {
         },
     ));
 
+    // 取消的扫描是部分结论：与 MD / HTML 同口径如实标注，避免被当成完整报告。
+    if report.cancelled {
+        s.push_str(
+            "#block(inset: 6pt, fill: luma(245), radius: 3pt)[⚠ 扫描已取消（显示已完成部分）]\n#v(2mm)\n",
+        );
+    }
+
     // 内容读取受限时如实标注「未扫描」范围（与 MD / HTML / 前端同口径）。
     if let Some(note) = content_skip_note(&report.content_skipped) {
         s.push_str(&format!(
             "#block(inset: 6pt, fill: luma(245), radius: 3pt)[⚠ {}]\n#v(2mm)\n",
-            breakable(&esc(&note))
+            typst_str(&note)
         ));
     }
 
     // 五维评分表 + 雷达图
     s.push_str("== 五维评分\n\n");
-    let dims: Vec<String> = report.radar_points.iter().map(|p| esc(&p.name)).collect();
+    let dims: Vec<String> = report
+        .radar_points
+        .iter()
+        .map(|p| typst_str(&p.name))
+        .collect();
     let cells: Vec<String> = report
         .radar_points
         .iter()
@@ -344,7 +355,7 @@ fn radar_label(name: &str, score: Option<u8>) -> String {
     let score = score
         .map(|v| v.to_string())
         .unwrap_or_else(|| "N/A".to_owned());
-    format!("{} {}", esc(&shown), score)
+    format!("{shown} {score}")
 }
 
 /// 雷达图的 typst 原生绘制：网格五边形 + 轴线 + 数据多边形 + 维度标签，
@@ -409,8 +420,9 @@ fn radar_typst(points: &[crate::dto::RadarPointDto]) -> String {
         let (dx, dy) = offset(i, RADAR_LABEL_R);
         let label = radar_label(&p.name, p.score);
         s.push_str(&format!(
-            "#place(center + horizon, dx: {dx:.2}mm, dy: {dy:.2}mm, text(size: {}pt, fill: luma(120))[{label}])\n",
-            RADAR_LABEL_FONT_PT
+            "#place(center + horizon, dx: {dx:.2}mm, dy: {dy:.2}mm, text(size: {}pt, fill: luma(120))[{}])\n",
+            RADAR_LABEL_FONT_PT,
+            typst_str(&label)
         ));
     }
     s.push_str("]\n]\n\n");
@@ -476,6 +488,14 @@ fn breakable(s: &str) -> String {
         }
     }
     out
+}
+
+/// 把动态文本作为 typst 字符串字面量嵌入 markup（`#("...")`）。
+///
+/// 直接写进 `[...]` 的文本会被 typst 当作 markup 解析（`#` / `*` / `_` / `[` /
+/// `]` / `$` 等可改变排版语义）；经字符串字面量转义后只作为普通文本呈现。
+fn typst_str(s: &str) -> String {
+    format!("#(\"{}\")", esc(s))
 }
 
 /// Unix 秒 → `YYYY-MM-DD HH:MM UTC`（报告头明确标注 UTC 口径，不做时区猜测）。
@@ -617,6 +637,62 @@ mod tests {
         let src = report_to_typst(&report, "PingFang SC");
         assert!(src.contains("内容读取受限"), "{src}");
         assert!(src.contains("超大文件 2 个"), "{src}");
+    }
+
+    /// 取消的扫描在 PDF 模板里如实标注「部分结果」。
+    #[test]
+    fn 模板_取消扫描如实标注() {
+        let mut report = fixture();
+        assert!(!report_to_typst(&report, "PingFang SC").contains("扫描已取消"));
+        report.cancelled = true;
+        let src = report_to_typst(&report, "PingFang SC");
+        assert!(src.contains("扫描已取消（显示已完成部分）"), "{src}");
+    }
+
+    /// 动态文本（维度名 / 引擎版本 / 雷达标签）注入 markup 特殊字符时
+    /// 必须经 `#("...")` 字符串字面量转义，不得被解析成排版语法。
+    #[test]
+    fn 模板_markup注入字符被字面量化() {
+        let mut report = fixture();
+        report.engine_version = "0.5.0\"] + *#f.id*".to_owned();
+        report.radar_points[0].name = "#(1+1)*[x]".to_owned();
+        let src = report_to_typst(&report, "PingFang SC");
+        assert!(
+            src.contains(r#"#("0.5.0\"] + *#f.id*")"#),
+            "引擎版本必须包成字符串字面量: {src}"
+        );
+        assert!(
+            src.contains(r##"#("#(1+1)*[x]")"##),
+            "维度名必须包成字符串字面量: {src}"
+        );
+    }
+
+    /// `breakable` 只用于正文展示，不得污染 metadata / 标识符（可复制、可检索）。
+    #[test]
+    fn 模板_标识符与文档标题不含零宽断点() {
+        let mut report = fixture();
+        report.repo_path = "a".repeat(180);
+        report.findings[0].id = "b".repeat(180);
+        let src = report_to_typst(&report, "PingFang SC");
+        let title_line = src
+            .lines()
+            .find(|l| l.starts_with("#set document("))
+            .unwrap();
+        assert!(!title_line.contains('\u{200b}'), "{title_line}");
+        let id_line = src.lines().find(|l| l.contains("id: \"")).unwrap();
+        assert!(!id_line.contains('\u{200b}'), "{id_line}");
+    }
+
+    /// 恶意维度名仍可完整导出 PDF（不会因 markup 注入导致编译失败）。
+    #[test]
+    fn pdf_导出_恶意维度名不破坏排版() {
+        let mut report = fixture();
+        report.radar_points[0].name = "#(panic)".to_owned();
+        report.engine_version = "\"] #panic [".to_owned();
+        match report_to_pdf(&report) {
+            Ok(bytes) => assert!(bytes.starts_with(b"%PDF")),
+            Err(msg) => assert!(msg.contains("中文字体"), "意外的错误: {msg}"),
+        }
     }
 
     #[test]

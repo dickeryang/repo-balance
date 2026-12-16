@@ -48,18 +48,21 @@ These constraints are intentional and are not vulnerabilities in themselves. If 
 - **CSP is `default-src 'self'`**: no external resource may be loaded (fonts, images, CDNs included)
 - **Minimal permissions**: `core:default` + `dialog:allow-open` + `core:event:default` + `updater:default` + `process:default` — **no** `fs` / `shell`
 - **Single source of paths**: only the system directory picker; no free-text path input
-- **Masked evidence**: secret values are masked while the evidence is built inside `rb-core`; neither IPC nor exports restore them
+- **Masked evidence** (built-in checkers): secret values are masked while the evidence is built inside `rb-core`; neither IPC nor exports restore them. WASM plugin findings must mask their own evidence per [`docs/plugins.md`](docs/plugins.md) (the host does not re-mask plugin output)
 - **Read-only scanning**: repository scripts are never executed and scanned repositories are never modified; the one exception is `.repobalance-ignore` saved from the settings page (ignore rules must travel with the repository) — the git object database and commit history are never touched
 - **WASM plugin sandbox**: checkers explicitly imported by the user run in the wasmi interpreter with **all host imports forbidden** (no filesystem / network / environment entry points) and are bounded by fuel, memory, output and finding-count limits; a load failure blocks the scan with an explicit error, while a runtime failure only yields an Info finding for that plugin and never aborts the scan
 
 ## Network behaviour
 
-RepoBalance has exactly one network path, and it is off by default:
+RepoBalance has exactly two network paths, both explicitly initiated by the user:
 
-- **Scanning is fully offline**: scanning, scoring, history, export and advisory-index import
-  never create an HTTP client and never open an outbound connection. Neither `rb-core` nor
-  the CLI links a network stack.
-- **The only outbound request comes from the update check** (`tauri-plugin-updater`) and only
+- **Local scanning is fully offline**: local scanning, scoring, history, export and
+  advisory-index import never create an HTTP client and never open an outbound connection.
+- **Remote repository checkup** (optional, user-supplied URL): only when a remote URL is
+  entered, `git2` (with https enabled) performs a shallow clone of that URL; no credentials
+  are read or stored and the credentials callback explicitly rejects interactive prompts;
+  no local repository content is sent anywhere.
+- **In-app update check** (desktop, off by default, `tauri-plugin-updater`): occurs only
   when the user clicks "Check for updates" or explicitly enables "Check for updates on
   startup" (stored on this machine, off by default). It fetches version metadata
   (`latest.json`) and the installer only — **no** repository content, paths, scan results or
@@ -67,5 +70,5 @@ RepoBalance has exactly one network path, and it is off by default:
 - **Update packages must be signed**: installers are signed with a minisign private key in the
   release pipeline, and the public key is embedded in `tauri.conf.json`. A missing or
   mismatched signature is rejected, so arbitrary downloaded binaries are never executed.
-- **Disabled means no traffic**: with the default settings the process makes no outbound
-  connection at all — verifiable with a firewall, `nettop` or a packet capture.
+- **With updates disabled and no remote checkup, no traffic occurs**: verifiable with a
+  firewall, `nettop` or a packet capture.

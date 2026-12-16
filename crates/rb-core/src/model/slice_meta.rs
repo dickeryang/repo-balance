@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -103,7 +104,10 @@ pub struct FileContent {
     /// 文件字节大小（元数据，零内容读取也可获得）。
     pub size: u64,
     /// 文件文本内容；超预算 / 二进制 / 读取失败时为 `None`。
-    pub content: Option<String>,
+    ///
+    /// 用 `Arc<str>` 共享文本：同一工作区采集结果可能按不同 `pattern` 生成
+    /// 多个 `FileContents` 切片，重叠文件的内容只占一份内存。
+    pub content: Option<Arc<str>>,
 }
 
 /// 历史 blob 元数据：路径 + 字节大小 + 首次引入提交摘要（不含内容字节）。

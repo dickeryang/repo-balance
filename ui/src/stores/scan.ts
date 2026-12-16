@@ -26,13 +26,33 @@ export const HISTORY_MAX = 20
  * （`scan.test.ts`）；应用代码只消费 store 实例，不要直接调用。
  */
 export function loadConfig(): ScanConfig {
+  let cfg: ScanConfig = { ...DEFAULT_CONFIG, enabledCheckers: [...ALL_CHECKER_IDS] }
   try {
     const raw = localStorage.getItem('rb-scan-config')
-    if (raw) return { ...DEFAULT_CONFIG, ...JSON.parse(raw) }
+    if (raw) {
+      const parsed: unknown = JSON.parse(raw)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        cfg = { ...cfg, ...(parsed as Partial<ScanConfig>) }
+      }
+    }
   } catch {
     /* localStorage 不可用时回退默认 */
   }
-  return { ...DEFAULT_CONFIG }
+  // 阈值 0 / 非法值归一化为默认，与后端 dto.rs 的 to_core_config 双层防护：
+  // 清空输入框或旧持久化数据不应让所有文件成「大文件」/所有旧分支成僵尸。
+  if (!(typeof cfg.bigFileThreshold === 'number' && cfg.bigFileThreshold > 0)) {
+    cfg.bigFileThreshold = DEFAULT_CONFIG.bigFileThreshold
+  }
+  if (!(typeof cfg.zombieBranchDays === 'number' && cfg.zombieBranchDays > 0)) {
+    cfg.zombieBranchDays = DEFAULT_CONFIG.zombieBranchDays
+  }
+  if (!Array.isArray(cfg.enabledCheckers)) {
+    cfg.enabledCheckers = [...ALL_CHECKER_IDS]
+  }
+  if (!Array.isArray(cfg.customRules)) {
+    cfg.customRules = []
+  }
+  return cfg
 }
 
 /** 单条历史的最小形状守卫：缺关键字段的条目（旧版本结构 / 手工构造 /
@@ -109,6 +129,8 @@ interface ScanOutcome {
   report: ScanReport | null
   /** 失败原因；成功为 null。 */
   error: string | null
+  /** 批量在途时被 resetToConnect 中止：当前轮按跳过处理。 */
+  aborted?: boolean
 }
 
 export const useScanStore = defineStore('scan', () => {
@@ -139,6 +161,21 @@ export const useScanStore = defineStore('scan', () => {
   // 后端代际号：由 startScan / startRemoteScan 返回，取消时回传做 CAS 校验，
   // 与前端 scanToken 配合形成双层防护（旧代取消不得落到批量衔接的下一轮）。
   let activeGeneration: number | null = null
+  // 启动命令尚未返回代际号时的取消意图：代际号到达后立即补发取消。
+  let pendingCancel = false
+  // 启动命令进行中（尚未拿到后端代际号）：期间到达的扫描事件按代际号暂存，
+  // 拿到本轮代际后只应用匹配的一代，旧轮迟到事件被丢弃。
+  let launchInProgress = false
+  const pendingProgress = new Map<number, ProgressEvent>()
+  const pendingTerminal = new Map<
+    number,
+    { kind: 'done'; report: ScanReport } | { kind: 'error'; error: string }
+  >()
+  let flushScanEvents: ((generation: number) => void) | null = null
+  // 在途启动命令的收尾 promise（含失效轮次自动补发取消），下一次启动前等待。
+  let launchPending: Promise<void> | null = null
+  // resetToConnect 发出的取消 IPC 屏障：下一次启动前等待取消生效。
+  let cancelBarrier: Promise<void> | null = null
   // 当前扫描的事件监听注销器：startScan 时注册，结束/重置时注销。
   let unlisteners: Promise<UnlistenFn>[] = []
 
@@ -361,6 +398,9 @@ export const useScanStore = defineStore('scan', () => {
 
   /** 注销当前扫描的事件监听。 */
   function unlistenScanEvents() {
+    flushScanEvents = null
+    pendingProgress.clear()
+    pendingTerminal.clear()
     unlisteners.forEach((p) => p.then((fn) => fn()).catch(() => {}))
     unlisteners = []
   }
@@ -374,65 +414,187 @@ export const useScanStore = defineStore('scan', () => {
     return ids.map((id) => ({ checkerId: id, status: 'pending', findingCount: 0 }))
   }
 
-  /** 注册本轮扫描的事件监听，回调按代际号过滤陈旧事件。 */
+  /** 注册本轮扫描的事件监听；回调按前端轮次与后端代际号双重过滤陈旧事件。 */
   function listenScanEvents(token: number) {
     unlistenScanEvents()
     const stale = () => token !== scanToken
+
+    const applyDone = (r: ScanReport) => {
+      unlistenScanEvents()
+      isScanning.value = false
+      activeGeneration = null
+      pendingCancel = false
+      // 收尾未收到完成事件的检查器行（如取消时中断在 check 阶段）。
+      checkerFeed.value = checkerFeed.value.map((row) =>
+        row.status === 'done' ? row : { ...row, status: 'done' },
+      )
+      // 批量模式：只收尾当前这一轮，视图跳转与历史写入由批量调度负责。
+      if (batchSettle) {
+        batchSettle({ report: r, error: null })
+        return
+      }
+      report.value = r
+      isCancelled.value = r.cancelled
+      if (!r.cancelled) void saveToHistory(r)
+      currentView.value = 3
+    }
+
+    const applyProgress = (p: ProgressEvent) => {
+      progress.value = p
+      if (p.stage === 'check' && p.checkerId) {
+        const rows = [...checkerFeed.value]
+        let row = rows.find((r) => r.checkerId === p.checkerId)
+        if (!row) {
+          row = { checkerId: p.checkerId, status: 'pending', findingCount: 0 }
+          rows.push(row)
+        }
+        // 完成事件携带 findingCount（number）；进入事件为 null/undefined。
+        if (typeof p.findingCount === 'number') {
+          row.status = 'done'
+          row.findingCount = p.findingCount
+        } else {
+          row.status = 'running'
+        }
+        checkerFeed.value = rows
+      }
+    }
+
+    const applyError = (error: string) => {
+      unlistenScanEvents()
+      isScanning.value = false
+      activeGeneration = null
+      pendingCancel = false
+      if (batchSettle) {
+        batchSettle({ report: null, error })
+        return
+      }
+      repoError.value = error
+      currentView.value = 1
+    }
+
+    flushScanEvents = (generation) => {
+      const p = pendingProgress.get(generation)
+      const terminal = pendingTerminal.get(generation)
+      pendingProgress.clear()
+      pendingTerminal.clear()
+      if (p) applyProgress(p)
+      if (terminal) {
+        if (terminal.kind === 'done') applyDone(terminal.report)
+        else applyError(terminal.error)
+      }
+    }
+
     unlisteners = [
       // scan-done：写入报告并跳转报告页；仅完成的扫描保存历史。
       // 取消的扫描后端会推送 cancelled=true 的部分报告，同样经此入口渲染，但不入历史。
-      onScanDone((r) => {
+      onScanDone((payload) => {
         if (stale()) return
-        unlistenScanEvents()
-        isScanning.value = false
-        // 收尾未收到完成事件的检查器行（如取消时中断在 check 阶段）。
-        checkerFeed.value = checkerFeed.value.map((row) =>
-          row.status === 'done' ? row : { ...row, status: 'done' },
-        )
-        // 批量模式：只收尾当前这一轮，视图跳转与历史写入由批量调度负责。
-        if (batchSettle) {
-          batchSettle({ report: r, error: null })
-          return
+        if (activeGeneration !== null) {
+          if (payload.generation !== activeGeneration) return
+          applyDone(payload.report)
+        } else if (launchInProgress) {
+          pendingTerminal.set(payload.generation, { kind: 'done', report: payload.report })
         }
-        report.value = r
-        isCancelled.value = r.cancelled
-        if (!r.cancelled) void saveToHistory(r)
-        currentView.value = 3
       }),
-      // scan-progress：更新进度；check 阶段按 checkerId 维护检查器 feed
+      // scan-progress：更新进度；check 阶段按 checkerId 维护检查器 feed。
       onScanProgress((p) => {
         if (stale()) return
-        progress.value = p
-        if (p.stage === 'check' && p.checkerId) {
-          const rows = [...checkerFeed.value]
-          let row = rows.find((r) => r.checkerId === p.checkerId)
-          if (!row) {
-            row = { checkerId: p.checkerId, status: 'pending', findingCount: 0 }
-            rows.push(row)
-          }
-          // 完成事件携带 findingCount（number）；进入事件为 null/undefined。
-          if (typeof p.findingCount === 'number') {
-            row.status = 'done'
-            row.findingCount = p.findingCount
-          } else {
-            row.status = 'running'
-          }
-          checkerFeed.value = rows
+        if (activeGeneration !== null) {
+          if (p.generation !== activeGeneration) return
+          applyProgress(p)
+        } else if (launchInProgress) {
+          pendingProgress.set(p.generation, p)
         }
       }),
       // scan-error：扫描失败，回接入页并展示错误；批量模式仅标记该仓库失败。
-      onScanError((error) => {
+      onScanError((payload) => {
         if (stale()) return
-        unlistenScanEvents()
-        isScanning.value = false
-        if (batchSettle) {
-          batchSettle({ report: null, error })
-          return
+        if (activeGeneration !== null) {
+          if (payload.generation !== activeGeneration) return
+          applyError(payload.error)
+        } else if (launchInProgress) {
+          pendingTerminal.set(payload.generation, { kind: 'error', error: payload.error })
         }
-        repoError.value = error
-        currentView.value = 1
       }),
     ]
+  }
+
+  /** 等待上一轮被放弃的后端启动 / 取消请求收尾（无在途请求时立即返回）。 */
+  async function waitForBackendIdle() {
+    while (launchPending || cancelBarrier) {
+      if (launchPending) await launchPending
+      if (cancelBarrier) await cancelBarrier
+    }
+  }
+
+  /** 携带代际号取消后端扫描，并同步取消态给界面。 */
+  async function sendCancel(generation: number) {
+    try {
+      await ipc.cancelScan(generation)
+      isCancelled.value = true
+    } catch (e) {
+      console.error('取消扫描失败:', e)
+      isCancelled.value = false
+    }
+  }
+
+  /**
+   * 发起一轮后端扫描并跟踪其代际号。
+   *
+   * - 启动命令返回前用户点取消：pendingCancel 在代际号到达后立即补发取消；
+   * - 启动命令返回前本轮已被重置 / 更换 / 下一轮取代：立即取消刚领到的
+   *   后端扫描，避免遗留占用导致后续扫描报「已有扫描正在进行」；
+   * - 扫描事件（scan-done）可能先于 invoke 返回值到达：若本轮已完成
+   *   （isScanning 已复位），只保留代际号清理，不覆写为进行中。
+   */
+  function trackLaunch(
+    token: number,
+    start: () => Promise<number>,
+    onError: (e: unknown) => void,
+  ): Promise<void> {
+    activeGeneration = null
+    pendingCancel = false
+    launchInProgress = true
+    let launch: Promise<number>
+    try {
+      launch = Promise.resolve(start())
+    } catch (e) {
+      launchInProgress = false
+      onError(e)
+      return Promise.resolve()
+    }
+    const settlement = launch.then(
+      async (generation) => {
+        launchInProgress = false
+        if (token !== scanToken) {
+          try {
+            await ipc.cancelScan(generation)
+          } catch {
+            /* 扫描可能已自行结束 */
+          }
+          return
+        }
+        if (!isScanning.value) return
+        activeGeneration = generation
+        // 代际号到达前已收到的本轮事件（含极快扫描的 scan-done）现在按代际应用。
+        flushScanEvents?.(generation)
+        if (pendingCancel) {
+          pendingCancel = false
+          // 若 flush 已用完成 / 失败事件收尾，则无需再向后端发取消。
+          if (activeGeneration === generation) await sendCancel(generation)
+        }
+      },
+      (e) => {
+        launchInProgress = false
+        if (token !== scanToken) return
+        onError(e)
+      },
+    )
+    const wrapped = settlement.finally(() => {
+      if (launchPending === wrapped) launchPending = null
+    })
+    launchPending = wrapped
+    return wrapped
   }
 
   async function startScan(path: string) {
@@ -451,16 +613,21 @@ export const useScanStore = defineStore('scan', () => {
     checkerFeed.value = freshCheckerFeed()
     const token = ++scanToken
     listenScanEvents(token)
-    try {
-      const generation = await ipc.startScan(path, scanConfig.value)
-      if (token === scanToken) activeGeneration = generation
-    } catch (e) {
+    // 上一轮被放弃但后端仍在启动 / 取消中：等其收尾再发起新轮。
+    if (launchPending || cancelBarrier) {
+      await waitForBackendIdle()
       if (token !== scanToken) return
-      unlistenScanEvents()
-      isScanning.value = false
-      repoError.value = String(e)
-      currentView.value = 1
     }
+    await trackLaunch(
+      token,
+      () => ipc.startScan(path, scanConfig.value),
+      (e) => {
+        unlistenScanEvents()
+        isScanning.value = false
+        repoError.value = String(e)
+        currentView.value = 1
+      },
+    )
   }
 
   /** 远程仓库体检：URL 浅克隆到临时目录后扫描（与本地扫描共用事件流）。 */
@@ -481,27 +648,31 @@ export const useScanStore = defineStore('scan', () => {
     const token = ++scanToken
     listenScanEvents(token)
     setCurrentView(2)
-    try {
-      const generation = await ipc.startRemoteScan(url, 1, scanConfig.value)
-      if (token === scanToken) activeGeneration = generation
-    } catch (e) {
+    if (launchPending || cancelBarrier) {
+      await waitForBackendIdle()
       if (token !== scanToken) return
-      unlistenScanEvents()
-      isScanning.value = false
-      repoError.value = String(e)
-      currentView.value = 1
     }
+    await trackLaunch(
+      token,
+      () => ipc.startRemoteScan(url, 1, scanConfig.value),
+      (e) => {
+        unlistenScanEvents()
+        isScanning.value = false
+        repoError.value = String(e)
+        currentView.value = 1
+      },
+    )
   }
 
   async function cancelScan() {
-    try {
-      // 带上领取扫描权时拿到的代际号：旧代 / 无扫描会被后端拒绝，
-      // 不会在批量衔接的瞬间误取消下一轮。
-      await ipc.cancelScan(activeGeneration ?? 0)
+    if (activeGeneration !== null) {
+      await sendCancel(activeGeneration)
+      return
+    }
+    if (launchPending) {
+      // 代际号尚未返回：登记取消意图，代际号到达后由 trackLaunch 立即补发。
+      pendingCancel = true
       isCancelled.value = true
-    } catch (e) {
-      console.error('取消扫描失败:', e)
-      isCancelled.value = false
     }
   }
 
@@ -568,27 +739,40 @@ export const useScanStore = defineStore('scan', () => {
       checkerFeed.value = freshCheckerFeed()
 
       const startedAt = Date.now()
+      if (launchPending || cancelBarrier) {
+        await waitForBackendIdle()
+        if (batchCancelled.value) {
+          item.status = 'skipped'
+          continue
+        }
+      }
       // 每轮一个 promise：scan-done / scan-error 都经 batchSettle 收尾。
       const outcome = await new Promise<ScanOutcome>((resolve) => {
         batchSettle = resolve
         const token = ++scanToken
         listenScanEvents(token)
-        ipc
-          .startScan(item.path, scanConfig.value)
-          .then((gen) => {
-            if (token === scanToken) activeGeneration = gen
-          })
-          .catch((e) => {
+        trackLaunch(
+          token,
+          () => ipc.startScan(item.path, scanConfig.value),
+          (e) => {
             if (token !== scanToken) return
             unlistenScanEvents()
             isScanning.value = false
             resolve({ report: null, error: String(e) })
-          })
+          },
+        )
       })
       batchSettle = null
       item.durationMs = Date.now() - startedAt
 
       const result = outcome.report
+      if (outcome.aborted) {
+        // resetToConnect 中止整批：当前轮按跳过处理（不是失败）。
+        item.status = 'skipped'
+        item.error = null
+        batchCancelled.value = true
+        continue
+      }
       if (!result) {
         item.status = 'failed'
         item.error = outcome.error ?? '未知错误'
@@ -685,16 +869,28 @@ export const useScanStore = defineStore('scan', () => {
   }
 
   function resetToConnect() {
-    // 批量在途：先让当前这一轮收尾，否则批量循环会等一个永不到来的完成事件
-    // （下面会注销监听并使代际号失效），队列将永久停在「进行中」。
+    // 批量在途：先让当前这一轮以「跳过」收尾，否则批量循环会等一个永不到来
+    // 的完成事件（下面会注销监听并使代际号失效），队列将永久停在「进行中」。
     if (batchSettle) {
-      batchSettle({ report: null, error: '批量体检已中止' })
+      batchSettle({ report: null, error: null, aborted: true })
       batchSettle = null
-      batchCancelled.value = true
     }
+    if (batchRunning.value) batchCancelled.value = true
     scanToken++ // 使任何在途扫描的迟到事件全部失效
-    activeGeneration = null // 代际号随之失效，迟到取消不得再命中任何一轮
     repoInfoToken++ // 在途的快照请求同样失效，回填被清空的状态没有意义
+    // 取消后端仍在运行的扫描（reset 不再只是清前端状态）。若启动命令尚未
+    // 返回代际号，trackLaunch 会在代际号到达后发现 token 失效并立即补发取消；
+    // 下一次启动会先等待 launchPending / cancelBarrier，避免撞上后端占用。
+    pendingCancel = false
+    const generation = activeGeneration
+    activeGeneration = null
+    if (generation !== null) {
+      const cancel = ipc.cancelScan(generation).catch(() => {})
+      const barrier = cancel.finally(() => {
+        if (cancelBarrier === barrier) cancelBarrier = null
+      })
+      cancelBarrier = barrier
+    }
     unlistenScanEvents()
     currentView.value = 1
     selectedPath.value = null
@@ -711,14 +907,9 @@ export const useScanStore = defineStore('scan', () => {
     scaleEstimate.value = null
   }
 
-  /** 更换仓库：取消在途扫描、清空全部状态并回到接入页。 */
+  /** 更换仓库：中止在途扫描 / 批量并取消后端，清空全部状态回到接入页。 */
   async function switchRepo() {
-    // 批量在途时先中止整批（否则循环会继续扫下一个仓库）。
-    if (batchRunning.value) await cancelBatch()
-    if (isScanning.value) {
-      await cancelScan()
-      isScanning.value = false
-    }
+    // resetToConnect 已负责中止在途批量与取消后端扫描（含启动中的轮次）。
     resetToConnect()
   }
 

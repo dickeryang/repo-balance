@@ -153,8 +153,10 @@ jobs:
   不需要扫两遍；退出码口径见上文「退出码」；
 - **评论原位更新**：评论带稳定标记，重复运行只编辑同一条，不会刷屏；fork PR 的
   默认 token 只读，评论 403 时降级为警告（体检结论不受影响）；
-- **CLI 产物**：action 下载 Release 资产 `repo-balance-cli-<platform>.tar.gz`，自
-  **包含该资产的 Release 起**可用（此前版本的 Release 没有 CLI 产物，会 404）；
+- **CLI 产物**：action 下载对应平台的 Release 资产
+  `repo-balance-cli-darwin-universal.tar.gz` / `repo-balance-cli-linux-x64.tar.gz` /
+  `repo-balance-cli-windows-x64.tar.gz`，自 **包含这些资产的 Release 起**可用
+  （此前版本的 Release 没有 CLI 产物，会 404）；
   Linux 产物在 ubuntu-22.04 构建，要求 glibc ≥ 2.35；macOS 为 universal 双架构；
 - 引用建议 pin 到 tag（如 `@v0.5.0`）或 commit SHA，避免 master 变更影响流水线。
 
@@ -203,15 +205,15 @@ set -e
 # 构建 CLI
 cargo build --release -p rb-core
 
-# 运行体检（--ci 模式，Critical 时退出码 2）
-./target/release/rb scan . --ci
+# 运行体检（--ci 模式，Critical 时退出码 2）：先捕获退出码再判断，
+# 避免 set -e 在到达判断分支前直接终止脚本。
+code=0
+./target/release/rb scan . --ci || code=$?
 
-# 捕获退出码
-code=$?
-if [ $code -eq 2 ]; then
+if [ "$code" -eq 2 ]; then
   echo "体检未通过：存在 Critical 问题"
   exit 1
-elif [ $code -ne 0 ]; then
+elif [ "$code" -ne 0 ]; then
   echo "体检运行出错"
   exit 1
 fi
@@ -226,7 +228,11 @@ rb scan . --json
 ```
 
 ```json
-{"repo":"/path/to/repo","totalScore":85,"findingCount":3,"critical":1,"warning":2,"info":0,"scope":null,"findings":[{"id":"big-files.history:a.bin","severity":"critical","title":"历史中存在大文件..."}]}
+{"repo":"/path/to/repo","totalScore":85,"findingCount":3,"critical":1,"warning":2,"info":0,"scope":null,"pluginCount":0,"checkerTimings":[{"checkerId":"big-files","durationMs":3}],"contentSkipped":{"oversized":0,"budgetExhausted":0,"binary":0,"readError":0},"findings":[{"id":"big-files.history:a.bin","severity":"critical","title":"历史中存在大文件..."}]}
 ```
+
+- `totalScore` 在全部维度 N/A 时为 `null`；`scope` 在受限扫描时为范围说明字符串；
+- `pluginCount` 为本次实际加载的 WASM 插件数；`checkerTimings` 为各检查器 check 阶段耗时；
+- `contentSkipped` 按原因统计未参与文本检查的文件数（超大 / 预算耗尽 / 二进制 / 读取失败）。
 
 可在 CI 中解析 JSON 后自定义质量门禁（如总分 < 70 则失败）。

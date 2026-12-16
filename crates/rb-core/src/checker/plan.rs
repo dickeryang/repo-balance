@@ -38,8 +38,12 @@ pub enum DataSlice {
 
 impl DataSlice {
     /// 构造文件内容切片；空或纯空白模式在构造入口即被拒绝（spec 5.2.1.2）。
+    ///
+    /// 首尾空白直接归一化掉：`" all "` / `"*.rs "` 这类写法若原样保留，
+    /// 加载校验能过但采集时永远匹配不到文件，属于静默失效。
     pub fn file_contents(pattern: &str) -> Result<Self> {
-        if pattern.trim().is_empty() {
+        let pattern = pattern.trim();
+        if pattern.is_empty() {
             return Err(RbError::InvalidSlice(
                 "FileContents 模式不能为空或纯空白".into(),
             ));

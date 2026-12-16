@@ -68,6 +68,7 @@ impl Default for ScanConfig {
 /// （[`FileContent::content`] 为 `None` 表示未读取，结构元数据始终齐全），
 /// 其余切片为纯元数据视图，不含 blob 内容字节。
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SliceData {
     /// 文件内容切片的采集结果（FileContents 请求）：路径 + 大小 + 文本内容。
     FileContents(Vec<FileContent>),

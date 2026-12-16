@@ -230,10 +230,33 @@ impl GitRepo {
         total_budget: u64,
         skipped: &mut Vec<ContentSkip>,
     ) -> Result<Vec<FileContent>> {
+        self.workdir_file_contents_with_skips_filtered(per_file_cap, total_budget, skipped, |_| {
+            true
+        })
+    }
+
+    /// 与 [`Self::workdir_file_contents_with_skips`] 同口径，`include` 为路径
+    /// 预筛（忽略规则 / `FileContents` pattern 并集）。
+    ///
+    /// 预筛在读文件内容 **之前** 执行：不匹配请求模式的文件既不读盘，也不
+    /// 消耗总预算，避免窄 pattern 被无关文件耗尽预算而静默拿不到内容。
+    pub fn workdir_file_contents_with_skips_filtered<F>(
+        &self,
+        per_file_cap: u64,
+        total_budget: u64,
+        skipped: &mut Vec<ContentSkip>,
+        include: F,
+    ) -> Result<Vec<FileContent>>
+    where
+        F: Fn(&str) -> bool,
+    {
         let files = self.walk_workdir_files()?;
         let mut spent = 0u64;
         let mut out = Vec::with_capacity(files.len());
         for f in files {
+            if !include(&f.rel) {
+                continue;
+            }
             let mut content = None;
             let mut skip_reason = None;
             if f.size > per_file_cap {
@@ -253,7 +276,7 @@ impl GitRepo {
                             skip_reason = Some(ContentSkipReason::Binary);
                         }
                         Ok(bytes) => {
-                            content = Some(String::from_utf8_lossy(&bytes).into_owned());
+                            content = Some(String::from_utf8_lossy(&bytes).into_owned().into());
                             spent += bytes.len() as u64;
                         }
                         Err(_) => skip_reason = Some(ContentSkipReason::ReadError),
@@ -297,10 +320,36 @@ impl GitRepo {
         total_budget: u64,
         skipped: &mut Vec<ContentSkip>,
     ) -> Result<Vec<DepFileContent>> {
+        self.dependency_file_contents_with_skips_filtered(
+            per_file_cap,
+            total_budget,
+            skipped,
+            |_| true,
+        )
+    }
+
+    /// 与 [`Self::dependency_file_contents_with_skips`] 同口径，`include` 为路径
+    /// 预筛（忽略规则）。
+    ///
+    /// 预筛在读盘、计预算与记录跳过 **之前** 执行：被忽略的依赖清单既不读入
+    /// 内存，也不消耗 64 MiB 预算、不进入 `content_skipped` 统计。
+    pub fn dependency_file_contents_with_skips_filtered<F>(
+        &self,
+        per_file_cap: u64,
+        total_budget: u64,
+        skipped: &mut Vec<ContentSkip>,
+        include: F,
+    ) -> Result<Vec<DepFileContent>>
+    where
+        F: Fn(&str) -> bool,
+    {
         let workdir = self.workdir_path()?;
         let mut spent = 0u64;
         let mut out = Vec::new();
         for d in self.dependency_files()? {
+            if !include(&d.path) {
+                continue;
+            }
             // 仅被 git 跟踪但工作区缺失的文件读不到内容，不产出条目。
             if !d.in_workdir {
                 skipped.push(ContentSkip {
@@ -606,6 +655,38 @@ impl GitRepo {
         limit: &HistoryLimit,
         skipped: &mut Vec<ContentSkip>,
     ) -> Result<Vec<HistoryFileContent>> {
+        self.history_file_contents_with_skips_filtered(
+            batch_size,
+            per_file_cap,
+            total_budget,
+            cancel_flag,
+            on_progress,
+            limit,
+            skipped,
+            |_| true,
+        )
+    }
+
+    /// 与 [`Self::history_file_contents_with_skips`] 同口径，`include` 为路径
+    /// 预筛（忽略规则）。
+    ///
+    /// 预筛在读取 blob 内容、计预算与记录跳过 **之前** 执行：被忽略的历史
+    /// 路径不占用 64 MiB 内容预算，也不出现在 `content_skipped` 里。
+    #[allow(clippy::too_many_arguments)]
+    pub fn history_file_contents_with_skips_filtered<F>(
+        &self,
+        batch_size: usize,
+        per_file_cap: u64,
+        total_budget: u64,
+        cancel_flag: Option<&AtomicBool>,
+        on_progress: Option<&dyn Fn(usize, usize)>,
+        limit: &HistoryLimit,
+        skipped: &mut Vec<ContentSkip>,
+        include: F,
+    ) -> Result<Vec<HistoryFileContent>>
+    where
+        F: Fn(&str) -> bool,
+    {
         let workdir = self.workdir_path()?;
         let commit_oids = self.limited_commit_oids(limit)?;
         let total_commits = commit_oids.len();
@@ -637,6 +718,7 @@ impl GitRepo {
                 skipped,
                 per_file_cap,
                 total_budget,
+                &include,
             );
             processed_commits += batch.len();
             if let Some(cb) = on_progress {
@@ -867,6 +949,7 @@ fn process_batch_with_content(
     skipped: &mut Vec<ContentSkip>,
     per_file_cap: u64,
     total_budget: u64,
+    include: &dyn Fn(&str) -> bool,
 ) {
     let Ok(repo) = git2::Repository::open(workdir) else {
         return;
@@ -897,6 +980,7 @@ fn process_batch_with_content(
             skipped,
             per_file_cap,
             total_budget,
+            include,
         );
     }
 }
@@ -915,6 +999,7 @@ fn collect_tree_blobs_with_content(
     skipped: &mut Vec<ContentSkip>,
     per_file_cap: u64,
     total_budget: u64,
+    include: &dyn Fn(&str) -> bool,
 ) {
     let Ok(tree) = repo.find_tree(tree_id) else {
         return;
@@ -942,8 +1027,13 @@ fn collect_tree_blobs_with_content(
                 skipped,
                 per_file_cap,
                 total_budget,
+                include,
             ),
             Some(git2::ObjectType::Blob) => {
+                // 忽略规则在内容读取与预算扣除之前生效：被忽略路径不占预算。
+                if !include(&path) {
+                    continue;
+                }
                 let key = (path, entry.id().to_string());
                 if preexisting.contains(&key) || seen.contains(&key) {
                     continue;
@@ -1351,6 +1441,78 @@ mod tests {
                 .any(|s| s.reason == ContentSkipReason::BudgetExhausted),
             "预算耗尽必须产出带原因的跳过记录"
         );
+    }
+
+    /// 工作区内容预筛（忽略规则）先于读取与预算扣除：被忽略文件不占预算、
+    /// 不进 skipped，后续文件仍能拿到内容。
+    #[test]
+    fn 工作区内容采集_预筛路径不占预算() {
+        let mut t = TestRepo::init();
+        t.commit(
+            &[("ignored/big.txt", &[b'x'; 64]), ("keep.txt", b"ok")],
+            "init",
+        );
+        let git = GitRepo::open(t.path()).unwrap();
+        let mut skipped = Vec::new();
+        let files = git
+            .workdir_file_contents_with_skips_filtered(1024, 2, &mut skipped, |p| {
+                !p.starts_with("ignored/")
+            })
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "keep.txt");
+        assert_eq!(files[0].content.as_deref(), Some("ok"));
+        assert!(skipped.is_empty(), "被忽略路径不应进入跳过统计");
+    }
+
+    /// 依赖内容采集的预筛同样先于读取与预算：被忽略的锁定文件不占预算。
+    #[test]
+    fn 依赖内容采集_预筛路径不占预算() {
+        let mut t = TestRepo::init();
+        let lock = vec![b'x'; 64];
+        t.commit(
+            &[("Cargo.lock", &lock), ("package.json", b"{\"name\":\"x\"}")],
+            "init",
+        );
+        let git = GitRepo::open(t.path()).unwrap();
+        let mut skipped = Vec::new();
+        let files = git
+            .dependency_file_contents_with_skips_filtered(1024, 16, &mut skipped, |p| {
+                !p.starts_with("Cargo.")
+            })
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "package.json");
+        assert_eq!(files[0].content.as_deref(), Some("{\"name\":\"x\"}"));
+        assert!(skipped.is_empty());
+    }
+
+    /// 历史内容采集的预筛同样先于读取与预算：被忽略的历史大文件不占预算。
+    #[test]
+    fn 历史内容采集_预筛路径不占预算() {
+        let mut t = TestRepo::init();
+        t.commit(
+            &[("ignored/big.txt", &[b'x'; 64]), ("keep.txt", b"ok")],
+            "init",
+        );
+        let git = GitRepo::open(t.path()).unwrap();
+        let mut skipped = Vec::new();
+        let files = git
+            .history_file_contents_with_skips_filtered(
+                64,
+                1024,
+                2,
+                None,
+                None,
+                &HistoryLimit::default(),
+                &mut skipped,
+                |p| !p.starts_with("ignored/"),
+            )
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "keep.txt");
+        assert_eq!(files[0].content.as_deref(), Some("ok"));
+        assert!(skipped.is_empty());
     }
 
     /// 依赖文件采集：识别生态与角色；git 跟踪状态与工作区存在性分开标记；

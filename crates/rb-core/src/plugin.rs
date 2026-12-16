@@ -51,6 +51,21 @@ const MAX_FINDING_SUGGESTION_CHARS: usize = 8 * 1024;
 /// 插件计划允许声明的切片数量上限。
 const MAX_PLAN_SLICES: usize = 16;
 
+/// 插件计划允许声明的不同 `file_contents` pattern 数量上限。
+///
+/// 每个 pattern 会生成独立切片；虽然工作区只读取一次，但多个重叠 pattern
+/// 仍会各自持有切片条目，限制数量避免声明式放大。
+const MAX_FILE_CONTENTS_PATTERNS: usize = 4;
+
+/// 单个表的元素数量上限（ffi 引用槽位，约 512 KiB 内存）。
+///
+/// wasmi 的 `StoreLimits` 默认不限制表元素且按表计数，恶意模块可在
+/// 实例化时声明数百万元素的表直接让宿主分配巨量内存。
+const MAX_TABLE_ELEMENTS: u32 = 65_536;
+
+/// 宿主失败结论的保留 id 前缀：插件自己的 finding id 不得以此开头。
+const RESERVED_FINDING_ID_PREFIX: &str = "host.";
+
 /// 插件 id 长度上限（用于注册表 id 与 finding 命名空间）。
 const MAX_PLUGIN_ID_CHARS: usize = 64;
 
@@ -137,6 +152,9 @@ impl PluginManifest {
         if self.name.trim().is_empty() {
             return Err(invalid("插件 name 不能为空"));
         }
+        if has_disallowed_control(&self.name, false) {
+            return Err(invalid("插件 name 不得包含控制字符"));
+        }
         if self.name.chars().count() > MAX_PLUGIN_NAME_CHARS {
             return Err(invalid(format!(
                 "插件 name 超过 {MAX_PLUGIN_NAME_CHARS} 字符"
@@ -147,24 +165,28 @@ impl PluginManifest {
                 "插件 version 超过 {MAX_PLUGIN_VERSION_CHARS} 字符"
             )));
         }
+        if has_disallowed_control(&self.version, false) {
+            return Err(invalid("插件 version 不得包含控制字符"));
+        }
         if self.description.chars().count() > MAX_PLUGIN_DESCRIPTION_CHARS {
             return Err(invalid(format!(
                 "插件 description 超过 {MAX_PLUGIN_DESCRIPTION_CHARS} 字符"
             )));
         }
-        if self.categories.is_empty() {
-            return Err(invalid(
-                "categories 不能为空（不写该字段时请依赖 category 的默认单维度）",
-            ));
+        if has_disallowed_control(&self.description, true) {
+            return Err(invalid("插件 description 不得包含控制字符"));
         }
-        if !self.categories.contains(&self.category) {
+        // 缺省 `categories` 等价于 `[category]`：直接反序列化后调用 validate
+        // 也必须接受省略该字段的合法 manifest（与 read_manifest 口径一致）。
+        let categories = self.effective_categories();
+        if !categories.contains(&self.category) {
             return Err(invalid(format!(
                 "categories {:?} 未包含主维度 {:?}",
-                self.categories, self.category
+                categories, self.category
             )));
         }
         let mut unique = HashSet::new();
-        for category in &self.categories {
+        for category in &categories {
             if !unique.insert(*category) {
                 return Err(invalid(format!("categories 中维度 {category:?} 重复")));
             }
@@ -175,10 +197,24 @@ impl PluginManifest {
                 self.plan.len()
             )));
         }
+        let mut file_patterns = HashSet::new();
         for slice in &self.plan {
             match slice {
-                DataSlice::FileContents { pattern } if pattern.trim().is_empty() => {
-                    return Err(invalid("plan 中的 file_contents.pattern 不能为空"));
+                DataSlice::FileContents { pattern } => {
+                    if pattern.trim().is_empty() {
+                        return Err(invalid("plan 中的 file_contents.pattern 不能为空"));
+                    }
+                    if pattern != pattern.trim() {
+                        return Err(invalid(format!(
+                            "plan 中的 file_contents.pattern `{pattern}` 不能包含首尾空白"
+                        )));
+                    }
+                    file_patterns.insert(pattern.as_str());
+                    if file_patterns.len() > MAX_FILE_CONTENTS_PATTERNS {
+                        return Err(invalid(format!(
+                            "plan 中的 file_contents.pattern 超过 {MAX_FILE_CONTENTS_PATTERNS} 个不同值"
+                        )));
+                    }
                 }
                 // 引擎目前没有为 WorkingTree 采集载荷；允许它只会让插件拿到 null，
                 // 属于「声明了却永远没数据」的静默陷阱，加载期直接拒绝。
@@ -270,8 +306,11 @@ impl WasmPlugin {
             )));
         }
         // 必须显式开启燃料计量：这是死循环 / 失控插件唯一的强制中止手段。
+        // 同时关闭 multi-memory（Rust wasm 目标默认不启用，插件不需要它）：
+        // 内存上限按单个线性内存计，允许多内存会成倍放大宿主分配。
         let mut config = Config::default();
         config.consume_fuel(true);
+        config.wasm_multi_memory(false);
         let engine = Engine::new(&config);
         let module = Module::new(&engine, bytes)
             .map_err(|e| invalid(format!("WASM 模块编译 / 校验失败: {e}")))?;
@@ -473,12 +512,27 @@ impl Checker for PluginChecker {
             Err(e) => vec![failure_finding(&self.plugin.manifest, &e.to_string())],
         }
     }
+
+    fn covered_categories(&self, findings: &[Finding]) -> Vec<Category> {
+        // 运行期失败的插件只产出一条宿主失败结论，未真正检查任何维度：
+        // 不能按 manifest 声明的 categories 计分，否则未检查维度会出现假满分。
+        if findings.len() == 1 && findings[0].id == failure_finding_id(&self.plugin.manifest) {
+            Vec::new()
+        } else {
+            self.categories()
+        }
+    }
+}
+
+/// 宿主生成的插件失败结论 id（`host.` 为保留命名空间）。
+fn failure_finding_id(manifest: &PluginManifest) -> String {
+    format!("plugin.{}.{RESERVED_FINDING_ID_PREFIX}error", manifest.id)
 }
 
 /// 插件执行失败时产出的可见结论（Info，不阻断扫描）。
 fn failure_finding(manifest: &PluginManifest, reason: &str) -> Finding {
     Finding {
-        id: format!("plugin.{}.error", manifest.id),
+        id: failure_finding_id(manifest),
         severity: Severity::Info,
         category: manifest.category,
         title: format!("WASM 插件「{}」执行失败", manifest.name),
@@ -512,13 +566,36 @@ fn parse_findings(
         if finding.id.trim().is_empty() {
             return Err(invalid("插件返回了空 id 的结论"));
         }
+        if finding.id.starts_with(RESERVED_FINDING_ID_PREFIX) {
+            return Err(invalid(format!(
+                "插件结论 id 不能以保留前缀 `{RESERVED_FINDING_ID_PREFIX}` 开头"
+            )));
+        }
+        if has_disallowed_control(&finding.id, false) {
+            return Err(invalid(format!("结论 {} 的 id 含控制字符", finding.id)));
+        }
         if finding.title.trim().is_empty() {
             return Err(invalid(format!("结论 {} 的 title 为空", finding.id)));
+        }
+        if has_disallowed_control(&finding.title, false) {
+            return Err(invalid(format!("结论 {} 的 title 含控制字符", finding.id)));
         }
         if !categories.contains(&finding.category) {
             return Err(invalid(format!(
                 "结论 {} 的 category {:?} 不在插件声明的 categories {:?} 中",
                 finding.id, finding.category, categories
+            )));
+        }
+        if has_disallowed_control(&finding.evidence, true) {
+            return Err(invalid(format!(
+                "结论 {} 的 evidence 含控制字符",
+                finding.id
+            )));
+        }
+        if has_disallowed_control(&finding.suggestion, true) {
+            return Err(invalid(format!(
+                "结论 {} 的 suggestion 含控制字符",
+                finding.id
             )));
         }
         check_chars(&finding.id, MAX_FINDING_ID_CHARS, "id")?;
@@ -545,6 +622,20 @@ fn check_chars(value: &str, limit: usize, field: &str) -> Result<()> {
         return Err(invalid(format!("插件结论 {field} 超过 {limit} 字符上限")));
     }
     Ok(())
+}
+
+/// 是否含控制字符（C0 / DEL / C1）。
+///
+/// 允许布局字符时放行 `\n` 与 `\t`（多行证据 / 建议），其余控制字符一律拒绝：
+/// 防止 ANSI 转义序列污染终端 / CI 日志或伪造日志行。
+fn has_disallowed_control(value: &str, allow_layout: bool) -> bool {
+    value.chars().any(|c| {
+        if allow_layout && (c == '\n' || c == '\t') {
+            false
+        } else {
+            c.is_control()
+        }
+    })
 }
 
 /// 读取插件元数据：实例化 → 调用 `rb_meta` → 解析 JSON。
@@ -592,8 +683,10 @@ fn instantiate(
 ) -> Result<(Store<StoreLimits>, Instance)> {
     let store_limits = StoreLimitsBuilder::new()
         .memory_size(limits.memory_bytes)
+        .memories(1)
         .instances(1)
         .tables(1)
+        .table_elements(MAX_TABLE_ELEMENTS)
         .build();
     let mut store = Store::new(engine, store_limits);
     store.limiter(|limits| limits);
@@ -784,6 +877,19 @@ mod tests {
         behavior: CheckBehavior,
         with_import: bool,
     ) -> Vec<u8> {
+        wasm_module_with_shape(meta, findings, behavior, with_import, 1, 1, None)
+    }
+
+    /// 可定制内存数量 / 初始页数 / 表大小的模块构造器（沙箱限制测试用）。
+    fn wasm_module_with_shape(
+        meta: &str,
+        findings: &str,
+        behavior: CheckBehavior,
+        with_import: bool,
+        memory_count: u32,
+        memory_pages: u32,
+        table_min: Option<u32>,
+    ) -> Vec<u8> {
         let meta_offset = 4096u32;
         let output_offset = 8192u32;
         let input_offset = 12288i32;
@@ -811,8 +917,20 @@ mod tests {
         // function section：三个本地函数，类型 0/1/2
         out.extend(section(3, vec![3, 0, 1, 2]));
 
-        // memory section：1 个内存，最小 1 页
-        out.extend(section(5, vec![0x01, 0x00, 0x01]));
+        if let Some(min) = table_min {
+            // table section：1 个 funcref 表，limits flag 0 + 最小元素数
+            let mut table = vec![0x01, 0x70, 0x00];
+            table.extend(leb_u32(min));
+            out.extend(section(4, table));
+        }
+
+        // memory section：指定数量内存，每个最小 memory_pages 页
+        let mut memory = leb_u32(memory_count);
+        for _ in 0..memory_count {
+            memory.push(0x00);
+            memory.extend(leb_u32(memory_pages));
+        }
+        out.extend(section(5, memory));
 
         // export section
         let mut exports = leb_u32(4);
@@ -1015,8 +1133,37 @@ mod tests {
         let findings = checker.check(&ctx);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].severity, Severity::Info);
-        assert_eq!(findings[0].id, "plugin.boom.error");
+        assert_eq!(findings[0].id, "plugin.boom.host.error");
         assert!(findings[0].title.contains("执行失败"));
+        assert!(
+            checker.covered_categories(&findings).is_empty(),
+            "运行期失败不得按 manifest 声明维度计覆盖度"
+        );
+    }
+
+    /// 插件运行期失败时，其声明的其余维度不得被算成满分。
+    #[test]
+    fn 插件运行期失败_声明维度不计覆盖度() {
+        let meta = r#"{"abi":1,"id":"failing","name":"失败插件","category":"structure","categories":["structure","history"],"plan":[]}"#;
+        let plugin = load_with(
+            meta,
+            "[]",
+            CheckBehavior::Trap,
+            false,
+            PluginLimits::default(),
+        );
+        let mut registry = crate::checker::CheckerRegistry::new();
+        registry
+            .register(Box::new(PluginChecker::new(plugin)))
+            .unwrap();
+        let mut t = crate::testutil::TestRepo::init();
+        t.commit(&[("a.txt", b"hi")], "init");
+        let report = crate::engine::scan::scan(t.path(), &registry).unwrap();
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].id, "plugin.failing.host.error");
+        assert_eq!(report.scores.structure, None);
+        assert_eq!(report.scores.history, None);
+        assert_eq!(report.scores.total(), None);
     }
 
     /// 死循环被燃料上限截断，而不是卡死扫描线程。
@@ -1037,7 +1184,11 @@ mod tests {
         let config = ScanConfig::default();
         let ctx = ScanContext::base(&snap, &config);
         let err = plugin.run(&ctx).unwrap_err().to_string();
-        assert!(err.contains("rb_check") || err.contains("燃料"), "{err}");
+        // 必须是燃料耗尽错误，而不是其它任何包含 `rb_check` 前缀的失败。
+        assert!(
+            err.contains("燃料") || err.to_lowercase().contains("fuel"),
+            "应为燃料耗尽：{err}"
+        );
     }
 
     /// 输出不是合法 JSON 时同样以错误暴露，而不是静默当作零结论。
@@ -1097,5 +1248,182 @@ mod tests {
         file.set_len(MAX_MODULE_BYTES as u64 + 1).unwrap();
         let err = WasmPlugin::from_file(&path).unwrap_err().to_string();
         assert!(err.contains("超过上限"), "{err}");
+    }
+
+    // ---- 沙箱资源上限 / 校验 / ABI 形状回归 ---------------------------------
+
+    /// 关闭 multi-memory：声明多个线性内存的模块加载期直接拒绝。
+    #[test]
+    fn 多线性内存_加载期拒绝() {
+        let wasm = wasm_module_with_shape(
+            &manifest_json("multi-mem", "structure"),
+            "[]",
+            CheckBehavior::ReturnStatic,
+            false,
+            2,
+            1,
+            None,
+        );
+        let err = WasmPlugin::from_bytes(&wasm).unwrap_err().to_string();
+        assert!(err.contains("WASM 模块"), "{err}");
+    }
+
+    /// 超大初始内存超过 StoreLimits（每个内存 64 MiB）→ 实例化失败而非分配。
+    #[test]
+    fn 超大初始内存_实例化拒绝() {
+        // 64 MiB = 1024 页；声明 1025 页的最小内存。
+        let wasm = wasm_module_with_shape(
+            &manifest_json("big-mem", "structure"),
+            "[]",
+            CheckBehavior::ReturnStatic,
+            false,
+            1,
+            1025,
+            None,
+        );
+        let err = WasmPlugin::from_bytes(&wasm).unwrap_err().to_string();
+        assert!(err.contains("实例化失败"), "{err}");
+    }
+
+    /// 超大初始表超过 StoreLimits.table_elements → 实例化失败，不分配巨量内存。
+    #[test]
+    fn 超大初始表_实例化拒绝() {
+        let wasm = wasm_module_with_shape(
+            &manifest_json("big-table", "structure"),
+            "[]",
+            CheckBehavior::ReturnStatic,
+            false,
+            1,
+            1,
+            Some(1_000_000),
+        );
+        let err = WasmPlugin::from_bytes(&wasm).unwrap_err().to_string();
+        assert!(err.contains("实例化失败"), "{err}");
+    }
+
+    /// 直接调用 `PluginManifest::validate`：省略 categories 等价于 [category]。
+    #[test]
+    fn manifest直接校验_省略categories合法() {
+        let manifest: PluginManifest = serde_json::from_str(
+            r#"{"abi":1,"id":"direct","name":"直接校验","category":"history","plan":[]}"#,
+        )
+        .unwrap();
+        assert!(manifest.validate().is_ok());
+        assert_eq!(manifest.effective_categories(), vec![Category::History]);
+    }
+
+    /// manifest 校验：pattern 首尾空白 / 不同 file_contents 数量超限 / 控制字符均拒绝。
+    #[test]
+    fn manifest校验_拒绝空白pattern与超限切片与控制字符() {
+        let base = |plan: Vec<DataSlice>, name: &str| PluginManifest {
+            abi: PLUGIN_ABI_VERSION,
+            id: "probe".into(),
+            name: name.into(),
+            version: String::new(),
+            description: String::new(),
+            category: Category::Structure,
+            categories: Vec::new(),
+            plan,
+        };
+        // 前导 / 尾随空白 pattern 不会匹配任何文件 → 拒绝
+        let mut m = base(Vec::new(), "ok");
+        m.plan
+            .push(serde_json::from_str(r#"{"file_contents":{"pattern":" *.rs "}}"#).unwrap());
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("首尾空白"), "{err}");
+
+        // 超过 4 个不同 pattern → 拒绝
+        let mut m = base(Vec::new(), "ok");
+        for i in 0..=MAX_FILE_CONTENTS_PATTERNS {
+            m.plan.push(DataSlice::FileContents {
+                pattern: format!("*.{i}"),
+            });
+        }
+        let err = m.validate().unwrap_err().to_string();
+        assert!(err.contains("file_contents.pattern"), "{err}");
+
+        // name / description 控制字符 → 拒绝
+        let err = base(Vec::new(), "bad\u{1b}[31m")
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("控制字符"), "{err}");
+        let mut m = base(Vec::new(), "ok");
+        m.description = "line1\u{7}bad".into();
+        assert!(m.validate().is_err());
+        m.description = "多行\n说明\t可用".into();
+        assert!(m.validate().is_ok(), "description 应允许换行与制表符");
+    }
+
+    /// 输入 JSON 的 `slices[].data` 必须是文档约定的 snake_case 键名。
+    #[test]
+    fn 输入json_slices_data键名与文档一致() {
+        let meta = r#"{"abi":1,"id":"shape","name":"形状","category":"structure","plan":["full_history",{"file_contents":{"pattern":"all"}}]}"#;
+        let plugin = load(meta, "[]");
+        let snap = snapshot();
+        let config = ScanConfig::default();
+        let mut ctx = ScanContext::base(&snap, &config);
+        ctx.insert_slice(DataSlice::FullHistory, SliceData::FullHistory(Vec::new()));
+        let file_slice = DataSlice::file_contents("all").unwrap();
+        ctx.insert_slice(
+            file_slice,
+            SliceData::FileContents(vec![crate::model::slice_meta::FileContent {
+                path: "src/main.rs".into(),
+                size: 2,
+                content: Some(std::sync::Arc::from("hi")),
+            }]),
+        );
+        let input = plugin.build_input(&ctx).unwrap();
+        let json = serde_json::to_value(&input).unwrap();
+        assert_eq!(json["slices"][0]["slice"], "full_history");
+        assert!(json["slices"][0]["data"]["full_history"].is_array());
+        assert_eq!(
+            json["slices"][1]["slice"]["file_contents"]["pattern"],
+            "all"
+        );
+        assert_eq!(
+            json["slices"][1]["data"]["file_contents"][0]["content"],
+            "hi"
+        );
+        assert!(
+            json["slices"][0]["data"].get("FullHistory").is_none(),
+            "不得再出现 PascalCase 键名"
+        );
+    }
+
+    /// 插件输出的控制字符与保留 `host.` 前缀 id 在解析期被拒绝。
+    #[test]
+    fn 输出校验_拒绝控制字符与保留前缀() {
+        let plugin = load(&manifest_json("output-check", "structure"), "[]");
+        let snap = snapshot();
+        let config = ScanConfig::default();
+        let ctx = ScanContext::base(&snap, &config);
+
+        let manifest = plugin.manifest();
+        let control = r#"[{"id":"x","severity":"info","category":"structure","title":"a\u001b[31mb","evidence":"e","suggestion":"s"}]"#;
+        let err = parse_findings(control, manifest, 1000)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("控制字符"), "{err}");
+
+        let reserved = r#"[{"id":"host.error","severity":"info","category":"structure","title":"t","evidence":"e","suggestion":"s"}]"#;
+        let err = parse_findings(reserved, manifest, 1000)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("保留前缀"), "{err}");
+
+        // 多行 evidence 合法
+        let multiline = r#"[{"id":"ok","severity":"info","category":"structure","title":"t","evidence":"l1\nl2","suggestion":"s"}]"#;
+        assert_eq!(parse_findings(multiline, manifest, 1000).unwrap().len(), 1);
+        let _ = ctx;
+    }
+
+    /// 空 categories 显式数组在 read_manifest 中归一化为 [category]。
+    #[test]
+    fn 显式空categories_归一化为单维度() {
+        let meta = r#"{"abi":1,"id":"empty-cats","name":"空类","category":"deps","categories":[]}"#;
+        let wasm = wasm_module(meta, "[]", CheckBehavior::ReturnStatic, false);
+        let plugin = WasmPlugin::from_bytes(&wasm).unwrap();
+        assert_eq!(plugin.manifest().categories, vec![Category::Deps]);
     }
 }

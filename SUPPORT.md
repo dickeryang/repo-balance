@@ -15,7 +15,7 @@
 ## 二、常见问题
 
 **Q：应用能联网吗？会上传我的仓库内容吗？**
-不会。仓衡无任何 HTTP 客户端，CSP 为 `default-src 'self'`，权限不含 `fs`/`shell`；扫描只读——除用户在设置页保存的 `.repobalance-ignore` 外，不写入被检查的仓库。详见 [SECURITY.md](SECURITY.md) 的「设计层面的安全边界」。
+不会。除可选的远程仓库体检（HTTPS 浅克隆）与设置页手动触发的「检查更新」外，仓衡不发起任何网络请求；CSP 为 `default-src 'self'`，权限不含 `fs`/`shell`；扫描只读——除用户在设置页保存的 `.repobalance-ignore` 外，不写入被检查的仓库。详见 [SECURITY.md](SECURITY.md) 的「设计层面的安全边界」。
 
 **Q：macOS 提示「无法打开，因为 Apple 无法检查其是否包含恶意软件」，Windows 出现 SmartScreen 警告？**
 当前发布包**未做代码签名**（开源项目常见）。macOS：右键应用 → 打开，或执行 `xattr -dr com.apple.quarantine /Applications/仓衡.app`；Windows：点「更多信息」→「仍要运行」。介意安全风险可自行从源码构建。

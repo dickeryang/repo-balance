@@ -471,7 +471,7 @@ mod tests {
             .map(|(path, content)| crate::model::slice_meta::FileContent {
                 path: path.into(),
                 size: content.map(|c| c.len() as u64).unwrap_or(0),
-                content: content.map(str::to_owned),
+                content: content.map(std::sync::Arc::from),
             })
             .collect();
         ctx.insert_slice(

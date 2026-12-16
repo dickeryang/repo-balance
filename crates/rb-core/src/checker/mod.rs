@@ -58,6 +58,14 @@ pub trait Checker: Send + Sync {
         vec![self.category()]
     }
 
+    /// 本次 `check` 实际覆盖的维度（默认等同 [`Checker::categories`]）。
+    ///
+    /// 运行期可能失败的检查器（如 WASM 插件）在未产出真实结论时覆写本方法
+    /// 缩减覆盖度，避免未检查维度被算成满分。`findings` 即本次 `check` 的返回值。
+    fn covered_categories(&self, _findings: &[Finding]) -> Vec<Category> {
+        self.categories()
+    }
+
     /// 声明本检查器需要的数据切片。
     ///
     /// 幂等：同一上下文多次调用结果等价；切片仅限 [`DataSlice`] 封闭集，

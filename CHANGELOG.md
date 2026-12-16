@@ -11,14 +11,22 @@
 - **WASM 检查器插件（沙箱）**：第三方检查器可用任意能产出 WASM 的语言编写，运行在 wasmi 0.40 纯解释器中：
   - **能力边界**：模块不得声明任何 import（文件系统 / 网络 / WASI / 环境变量一律无入口），加载期直接拒绝；每次 `check` 新建 Store / Instance，状态不跨调用累积；
   - **ABI v1（JSON 进出）**：导出 `memory` + `rb_alloc(len)->ptr` + `rb_meta()->packed` + `rb_check(ptr,len)->packed`；元数据校验 id / 名称 / 维度 / 切片计划（最多 16 个，`working_tree` 明确拒绝），输出校验维度必须已声明、字段长度、条数上限，并统一加 `plugin.<id>.` 命名空间后去重排序；
-  - **资源上限**：单次 50M 指令燃料、64 MiB 线性内存、48 MiB 输入、8 MiB 输出、1,000 条结论、64 KiB 元数据；模块文件 64 MiB（桌面端导入 32 MiB）；超限 / 陷阱只让本插件失败（运行期转一条 `plugin.<id>.error` 的 Info 结论），不中断整次扫描；
+  - **资源上限**：单次 50M 指令燃料、64 MiB 线性内存、48 MiB 输入、8 MiB 输出、1,000 条结论、64 KiB 元数据；单内存 / 单表且限制初始内存页与表大小；模块文件 64 MiB（桌面端导入 32 MiB）；超限 / 陷阱只让本插件失败（运行期转一条 `plugin.<id>.host.error` 的 Info 结论，且不计入维度覆盖度），不中断整次扫描；`host.` 为宿主保留命名空间，插件输出不得冒用；
   - **CLI**：`rb scan … --plugin FILE`（可重复）加载插件；新增 `rb plugin FILE` 只读校验（WASM / 无 import / 元数据 / ABI）；`--json` 增加 `pluginCount` 字段，人类可读输出列出已启用插件；
-  - **桌面端**：设置页新增「检查器插件（WASM）」：导入（先校验后原子写入应用数据目录 `plugins/<id>.wasm`）、列表（名称 / id / 版本 / 维度 / 体积，加载失败显示原因）、移除（文件名白名单拒绝路径穿越）；扫描启动前统一装配注册表，任何插件加载失败快速失败，不静默跳过；
-  - 内核结构调整：`Checker::id` 返回 `&str`（插件 id 运行时载入）、`ScanProgress.checker_id` 改为 `String`、`SliceData` 补 `Serialize/Deserialize`（插件输入）、新增 `RbError::Plugin`；
-  - 文档：[`docs/plugins.md`](docs/plugins.md)（ABI / 元数据 / 输入输出 / 资源与失败语义）；新增 13 个沙箱与 ABI 用例、4 个桌面端插件目录 / 体积 / 路径穿越用例、1 个错误映射用例。
+  - **桌面端**：设置页新增「检查器插件（WASM）」：导入（先校验后原子写入应用数据目录 `plugins/<id>.wasm`）、列表（名称 / id / 版本 / 维度 / 体积，加载失败显示原因）、移除（文件名白名单拒绝路径穿越）；目录扫描忽略隐藏文件与符号链接、读取有界、错误不回显绝对路径，耗时的枚举 / 导入放到阻塞线程池；扫描启动前统一装配注册表，任何插件加载失败快速失败，不静默跳过；
+  - 内核结构调整：`Checker::id` 返回 `&str`（插件 id 运行时载入）、`ScanProgress.checker_id` 改为 `String`、`SliceData` 补 `Serialize/Deserialize`（`snake_case` 键名与文档一致）、新增 `RbError::Plugin`；
+  - 文档：[`docs/plugins.md`](docs/plugins.md)（ABI / 元数据 / 输入输出 / 资源与失败语义）；新增 22 个沙箱与 ABI 用例、10 个桌面端插件目录 / 体积 / 路径穿越 / 导入用例、1 个错误映射用例。
 
 ### 修复
 
+- **发布前全面审查修复·第六轮（2026-12-16）**：
+  - **前端取消 / 重置竞态**：`cancelScan` 在 `start_scan` 代际号返回前点击会丢失取消 → 记录取消意图，代际号到达后立即补发；`resetToConnect` / `switchRepo` 原先只清前端状态不取消后端，且立即注销监听 → 现在会取消当前代际（或让在途启动收尾后补发取消），下一次启动先等待在途启动 / 取消落地；批量被重置中止时当前项按「跳过」而非「失败」处理；移除后端并不发送的 `scan-cancelled` 死监听；`loadConfig` 同样把 `<= 0` 阈值归一化回默认
+  - **扫描事件携带后端代际号**：`scan-progress` / `scan-done` / `scan-error` 载荷统一附带 `generation`（完成 / 失败为 `{ generation, report | error }`），前端在启动返回代际前按代际暂存、返回后只应用匹配本轮的事件，被取消或被新扫描取代的旧轮迟到 `scan-done` / `scan-error` / 进度事件不再污染新一轮状态
+  - **PDF 导出安全与一致性**：补齐取消扫描提示块（与 MD / HTML / 前端同口径）；文档标题 / finding id 不再插入零宽断点（保证可复制检索）；引擎版本、维度名、雷达标签等动态文本改为 `#("…")` 字符串字面量注入，恶意 markup 不再被解析或破坏排版
+  - **导出口径统一**：Markdown 导出补总分与取消标记，仓库路径 / 标题等动态文本转义、行内代码与证据围栏按反引号数量自适应加长；JSON 导出补 `totalScore`（全 N/A 为 `null`）；补 MD / JSON / PDF 用例覆盖
+  - **扫描切片采集**：工作区内容只读一次，先按 glob / 忽略规则过滤再计入预算；历史 / 依赖内容切片同样先忽略过滤再去重、读取与计预算（新增过滤版本 API，避免被忽略文件挤占预算）
+  - **远程体检取消与代际**：`clone_shallow_with_cancel` 支持克隆期间取消（新增 `RbError::Cancelled` 映射）；后端 `begin_scan` 允许取代「已取消但尚未退出」的旧扫描（代际递增保证旧 `finish_scan` 不会误清新状态）；`rb scan-url` 报告中的仓库标签改为 URL 而非临时克隆目录
+  - **发布与配置漂移**：桌面端发布流水线补建 `rb` CLI 二进制并随 Release 上传三平台 `repo-balance-cli-*.tar.gz`；`action.yml` 的 `args` 改用 `shlex.split` 解析；AtomGit 流水线产出 JSON 报告 artifact；修正自定义规则负向前瞻示例、忽略规则 lint 列表、支持文档网络说明、CI 集成示例 / JSON 示例 / CLI 产物名、分发清单、README / 路线图文档同步
 - **v0.5.0 发布前遗留问题的收尾**（对应 0.5.0 各轮审查中如实记录、但本轮未做的观察项）：
   - **「未扫描」不再静默**：工作区 / 历史 / 依赖三类内容切片采集时记录跳过文件的路径与原因（超大 / 预算耗尽 / 二进制 / 读取失败），按忽略规则复筛后汇总进 `ScanReport.content_skipped` → DTO `contentSkipped` → JSON / Markdown / HTML / PDF / CLI `--json` 与报告页同源展示；旧报告缺字段按 0 处理，不影响历史载入
   - **`cancel_scan` 代际 CAS**：后端改为按代际隔离的取消标志（`begin_scan` 返回代际号与专属标志，`cancel_scan(generation)` 在同一临界区内校验代际并置位，`finish_scan` 仅匹配代际才收尾）；前端 `startScan` 回传代际号给取消调用，批量衔接瞬间迟到的旧代取消不再误伤下一轮

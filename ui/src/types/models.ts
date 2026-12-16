@@ -124,6 +124,20 @@ export interface ProgressEvent {
   percent?: number
   /** 检查器产出的 finding 数（check 阶段完成事件携带；进入事件为 null/undefined）。 */
   findingCount?: number | null
+  /** 后端扫描代际号：用于丢弃被新扫描取代的旧轮迟到事件。 */
+  generation: number
+}
+
+/** 扫描完成事件载荷（带后端代际号）。 */
+export interface ScanDoneEvent {
+  generation: number
+  report: ScanReport
+}
+
+/** 扫描失败事件载荷（带后端代际号）。 */
+export interface ScanErrorEvent {
+  generation: number
+  error: string
 }
 
 /** 单条自定义规则（字段语义见 docs/custom-rules.md，与后端 CustomRuleDto 一一对应）。 */

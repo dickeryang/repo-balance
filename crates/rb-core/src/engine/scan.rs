@@ -125,34 +125,56 @@ pub fn scan_with_progress(
     let mut content_skipped = ContentSkipStats::default();
     let mut counted_skip_paths: HashSet<String> = HashSet::new();
 
+    // 工作区内容切片统一采集一次：多个 pattern 共享同一份读取结果与 32 MiB
+    // 预算（预筛后非匹配文件不读盘、不耗预算），避免按 pattern 重复全仓读取。
+    let file_slices: Vec<(DataSlice, String)> = merged
+        .slices()
+        .iter()
+        .filter_map(|slice| match slice {
+            DataSlice::FileContents { pattern } => Some((slice.clone(), pattern.clone())),
+            _ => None,
+        })
+        .collect();
+    let workdir_files = if file_slices.is_empty() {
+        None
+    } else {
+        report_progress("workdir", 0, 0);
+        let patterns: Vec<&str> = file_slices.iter().map(|(_, p)| p.as_str()).collect();
+        let collect_all = patterns.contains(&"all");
+        let mut skipped = Vec::new();
+        let files = repo.workdir_file_contents_with_skips_filtered(
+            FILE_CONTENT_PER_FILE_CAP,
+            FILE_CONTENT_TOTAL_BUDGET,
+            &mut skipped,
+            |path| {
+                !ignore.is_ignored(path)
+                    && (collect_all
+                        || patterns
+                            .iter()
+                            .any(|p| crate::glob::matches_pattern(p, path)))
+            },
+        )?;
+        let kept: Vec<_> = skipped
+            .into_iter()
+            .filter(|s| !ignore.is_ignored(&s.path))
+            .collect();
+        content_skipped.extend_unique(&kept, &mut counted_skip_paths);
+        report_progress("workdir", 1, 1);
+        Some(files)
+    };
+
     // 定点采集：按合并后的计划逐切片落地，未声明的切片保持未就绪。
     for slice in merged.slices() {
         match slice {
             DataSlice::FileContents { pattern } => {
-                report_progress("workdir", 0, 0);
-                let mut skipped = Vec::new();
-                let files = repo.workdir_file_contents_with_skips(
-                    FILE_CONTENT_PER_FILE_CAP,
-                    FILE_CONTENT_TOTAL_BUDGET,
-                    &mut skipped,
-                )?;
-                let kept: Vec<_> = skipped
-                    .into_iter()
-                    .filter(|s| {
-                        !ignore.is_ignored(&s.path)
-                            && crate::glob::matches_pattern(pattern, &s.path)
-                    })
-                    .collect();
-                content_skipped.extend_unique(&kept, &mut counted_skip_paths);
-                let files: Vec<_> = files
-                    .into_iter()
-                    .filter(|f| {
-                        !ignore.is_ignored(&f.path)
-                            && crate::glob::matches_pattern(pattern, &f.path)
-                    })
-                    .collect();
-                ctx.insert_slice(slice.clone(), SliceData::FileContents(files));
-                report_progress("workdir", 1, 1);
+                if let Some(files) = &workdir_files {
+                    let matched: Vec<crate::model::slice_meta::FileContent> = files
+                        .iter()
+                        .filter(|f| crate::glob::matches_pattern(pattern, &f.path))
+                        .cloned()
+                        .collect();
+                    ctx.insert_slice(slice.clone(), SliceData::FileContents(matched));
+                }
             }
             DataSlice::FullHistory => {
                 let history_cb = on_progress.map(|cb| {
@@ -201,7 +223,7 @@ pub fn scan_with_progress(
                     since: config.history_since,
                 };
                 let mut skipped = Vec::new();
-                let files = repo.history_file_contents_with_skips(
+                let files = repo.history_file_contents_with_skips_filtered(
                     DEFAULT_BATCH_SIZE,
                     HISTORY_FILE_CONTENT_PER_FILE_CAP,
                     HISTORY_FILE_CONTENT_TOTAL_BUDGET,
@@ -209,6 +231,7 @@ pub fn scan_with_progress(
                     history_cb.as_ref().map(|c| c as &dyn Fn(usize, usize)),
                     &limit,
                     &mut skipped,
+                    |path| !ignore.is_ignored(path),
                 )?;
                 let kept: Vec<_> = skipped
                     .into_iter()
@@ -227,10 +250,11 @@ pub fn scan_with_progress(
             }
             DataSlice::DependencyFileContents => {
                 let mut skipped = Vec::new();
-                let files = repo.dependency_file_contents_with_skips(
+                let files = repo.dependency_file_contents_with_skips_filtered(
                     DEP_FILE_PER_FILE_CAP,
                     DEP_FILE_TOTAL_BUDGET,
                     &mut skipped,
+                    |path| !ignore.is_ignored(path),
                 )?;
                 let kept: Vec<_> = skipped
                     .into_iter()
@@ -258,10 +282,12 @@ pub fn scan_with_progress(
     }
 
     // check 阶段：逐检查器纯计算产出 findings，每个检查器进入/完成各上报一次。
+    // 覆盖度同时累加：只有本次确实产出结论的检查器才为其声明维度计分。
     let total_checkers = registry.list().len();
     report_progress("check", 0, total_checkers);
     let mut findings = Vec::new();
     let mut checker_timings = Vec::with_capacity(total_checkers);
+    let mut covered: HashSet<Category> = HashSet::new();
     for (i, checker) in registry.list().iter().enumerate() {
         if let Some(cb) = on_progress {
             cb(ScanProgress {
@@ -274,7 +300,9 @@ pub fn scan_with_progress(
         }
         let before = findings.len();
         let check_started = Instant::now();
-        findings.extend(checker.check(&ctx));
+        let produced = checker.check(&ctx);
+        covered.extend(checker.covered_categories(&produced));
+        findings.extend(produced);
         checker_timings.push(CheckerTiming {
             checker_id: checker.id().to_owned(),
             duration_ms: check_started.elapsed().as_millis() as u64,
@@ -290,13 +318,9 @@ pub fn scan_with_progress(
         }
     }
 
-    // 评分：仅对已注册检查器覆盖的维度计分，未覆盖维度为 None（N/A）。
-    // 覆盖度取 `categories()`：跨维度检查器（自定义规则）可声明多个维度。
-    let covered: HashSet<Category> = registry
-        .list()
-        .iter()
-        .flat_map(|c| c.categories())
-        .collect();
+    // 评分：仅对已注册且本次实际覆盖的维度计分，未覆盖维度为 None（N/A）。
+    // 覆盖度取 `covered_categories()`：跨维度检查器（自定义规则）可声明多个维度，
+    // 运行期失败的插件则不贡献覆盖度（不出现假满分）。
     let scores = compute_scores(&findings, &covered);
 
     let report = ScanReport {
@@ -555,7 +579,7 @@ mod tests {
                         severity: Severity::Info,
                         category: Category::Structure,
                         title: "seen".into(),
-                        evidence: f.content.clone().unwrap_or_default(),
+                        evidence: f.content.as_deref().unwrap_or_default().to_owned(),
                         suggestion: "none".into(),
                     })
                     .collect()

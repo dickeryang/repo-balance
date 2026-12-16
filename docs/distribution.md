@@ -107,6 +107,7 @@ Release 资产里应包含：
 - [ ] `RepoBalance_<ver>_amd64.deb` / `_amd64.AppImage`（Linux）
 - [ ] `*.sig`（每个平台的更新包签名）
 - [ ] `latest.json`（应用内更新的清单）
+- [ ] `repo-balance-cli-darwin-universal.tar.gz` / `repo-balance-cli-linux-x64.tar.gz` / `repo-balance-cli-windows-x64.tar.gz`（GitHub Action 消费的 CLI 产物）
 - [ ] `SHA256SUMS.txt` + `repo-balance.rb` / `repo-balance.json` / 三个 winget yaml
 
 缺 `latest.json` 或 `.sig` 说明签名 secret 没配好（流水线会给出 warning）。

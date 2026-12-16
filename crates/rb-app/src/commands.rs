@@ -2,11 +2,12 @@
 //!
 //! start_scan 异步包装同步 engine::scan，完成后 emit scan-done
 //! （取消的扫描推送 cancelled=true 的部分报告，同样经 scan-done）；
-//! 失败 emit scan-error。
+//! 失败 emit scan-error；三类扫描事件均携带后端代际号供前端过滤旧轮迟到事件。
 //!
 //! 本模块不含业务逻辑：阈值换算、规则校验、漏洞库校验等口径都在 rb-core
 //! 或纯函数中（便于单测），命令层只做「取参数 → 调内核 → 回结果」。
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -104,9 +105,11 @@ pub async fn repo_info(path: String) -> Result<RepoSnapshotDto, String> {
 /// 由前端按当前 locale 翻译；`check` 阶段携带 `checkerId`（进入时）与
 /// `findingCount`（完成时）；字段与前端 `ProgressEvent` 类型
 /// 一一对应（camelCase：stage/checkerId/done/total/percent）。
-fn progress_payload(p: rb_core::engine::scan::ScanProgress) -> serde_json::Value {
+/// 附带后端代际号 `generation`，供前端丢弃被新扫描取代的旧轮迟到事件。
+fn progress_payload(p: rb_core::engine::scan::ScanProgress, generation: u64) -> serde_json::Value {
     let percent = estimate_percent(p.stage, p.done, p.total);
     serde_json::json!({
+        "generation": generation,
         "stage": p.stage,
         "checkerId": p.checker_id,
         "done": p.done,
@@ -152,7 +155,7 @@ pub enum ScanSource {
 }
 
 /// 启动扫描：异步包装同步 scan（spawn_blocking 避免占死 tokio worker），
-/// 完成后 emit scan-done；失败 emit scan-error（与用户取消事件分离）。
+/// 完成后 emit scan-done；失败 emit scan-error（含取消因失败中止的路径）。
 /// `config` 为 `None` 时使用默认配置（大文件阈值 1 MiB、启用 big-files）。
 #[tauri::command]
 pub async fn start_scan(
@@ -214,7 +217,14 @@ async fn launch_scan(
 
     // 插件与内置检查器在启动扫描前一次性装配：任何插件无法加载（文件损坏 /
     // 元数据非法 / id 冲突）都快速失败，而不是让用户以为它已参与体检。
-    let registry = build_registry(&app, &cfg, compiled_rules)?;
+    // 装配会编译 / 校验 WASM 模块，放入 spawn_blocking 避免占死 tokio worker。
+    let plugin_dir = plugins_dir(&app)?;
+    let cfg_for_registry = cfg.clone();
+    let registry = tauri::async_runtime::spawn_blocking(move || {
+        build_registry(&plugin_dir, &cfg_for_registry, compiled_rules)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
     // 领取扫描权：拿到本代代际号与专属取消标志，拒绝并发扫描。
     // 代际号回传给前端，后续取消必须带上它，避免旧代取消误伤下一轮。
@@ -232,7 +242,7 @@ async fn launch_scan(
             // 历史采集批次级细粒度进度 → 检查器逐个完成 → 完成）。
             let app_for_progress = app_for_blocking.clone();
             let progress_cb = move |p: rb_core::engine::scan::ScanProgress| {
-                let _ = app_for_progress.emit("scan-progress", progress_payload(p));
+                let _ = app_for_progress.emit("scan-progress", progress_payload(p, generation));
             };
             let mut core_config = cfg.to_core_config(now_secs());
             // 漏洞库在壳层载入（rb-core 不做文件 I/O）；缺失/损坏时静默降级为
@@ -252,7 +262,13 @@ async fn launch_scan(
                     // 是实现细节，不应出现在报告页与扫描历史里。
                     let tmp = tempfile::tempdir().map_err(rb_core::RbError::Io)?;
                     eprintln!("浅克隆 {url} (depth={depth}) …");
-                    rb_core::git::clone_shallow(url, tmp.path(), *depth)?;
+                    // 克隆同样响应取消：切换仓库 / 取消批量时不必等网络传输自然结束。
+                    rb_core::git::clone_shallow_with_cancel(
+                        url,
+                        tmp.path(),
+                        *depth,
+                        Some(cancel_flag_arc.as_ref()),
+                    )?;
                     let mut report = rb_core::engine::scan::scan_with_progress(
                         tmp.path(),
                         &registry,
@@ -281,13 +297,23 @@ async fn launch_scan(
                     dto.cancelled = true;
                 }
                 dto.scope_note = scope_note;
-                let _ = app_handle.emit("scan-done", dto);
+                // 事件统一携带后端代际号，前端据此过滤被新扫描取代的旧轮迟到事件。
+                let _ = app_handle.emit(
+                    "scan-done",
+                    serde_json::json!({ "generation": generation, "report": dto }),
+                );
             }
             Ok(Err(e)) => {
-                let _ = app_handle.emit("scan-error", map_error(e));
+                let _ = app_handle.emit(
+                    "scan-error",
+                    serde_json::json!({ "generation": generation, "error": map_error(e) }),
+                );
             }
             Err(e) => {
-                let _ = app_handle.emit("scan-error", e.to_string());
+                let _ = app_handle.emit(
+                    "scan-error",
+                    serde_json::json!({ "generation": generation, "error": e.to_string() }),
+                );
             }
         }
     });
@@ -300,7 +326,7 @@ async fn launch_scan(
 /// 「是否有规则」驱动；WASM 插件只要存在于插件目录就参与——插件无法加载时
 /// 直接返回错误，扫描不会带着「看起来启用了、实际没跑」的状态开始。
 fn build_registry(
-    app: &tauri::AppHandle,
+    plugins_dir: &Path,
     cfg: &crate::dto::ScanConfigDto,
     compiled_rules: Vec<rules::CompiledRule>,
 ) -> Result<rb_core::checker::CheckerRegistry, String> {
@@ -351,12 +377,11 @@ fn build_registry(
     }
 
     // WASM 插件：目录内的文件都是用户显式导入的，任何加载失败都快速失败。
-    let dir = plugins_dir(app)?;
-    for file in plugin_files(&dir)? {
+    for file in plugin_files(plugins_dir)? {
         let plugin = load_plugin_file(&file)?;
         registry
             .register(Box::new(PluginChecker::new(plugin)))
-            .map_err(|e| format!("注册插件 {} 失败: {e}", file.display()))?;
+            .map_err(|e| format!("注册插件 {} 失败: {e}", plugin_label(&file)))?;
     }
 
     Ok(registry)
@@ -373,7 +398,18 @@ fn plugins_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// 列出插件目录内的 `.wasm` 文件（按文件名排序，保证展示与注册顺序稳定）。
+/// 插件展示用标签：只保留文件名，错误消息不回显本机绝对路径。
+fn plugin_label(path: &Path) -> String {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("插件文件")
+        .to_owned()
+}
+
+/// 列出插件目录内的 `.wasm` 普通文件（按文件名排序，保证展示与注册顺序稳定）。
+///
+/// 与 `remove_plugin` 白名单同口径：隐藏文件（`.` 开头）不列出，因此列表里
+/// 的每一项都可移除；符号链接既不跟随也不列出，避免把目录外文件当插件加载。
 fn plugin_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -383,28 +419,52 @@ fn plugin_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     let mut files = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| format!("读取插件目录失败: {e}"))?;
-        let path = entry.path();
-        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("wasm") {
-            files.push(path);
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if Path::new(name).extension().and_then(|s| s.to_str()) != Some("wasm") {
+            continue;
+        }
+        // entry.file_type() 不跟随符号链接：只接受普通文件。
+        if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            files.push(entry.path());
         }
     }
     files.sort();
     Ok(files)
 }
 
-/// 读取并校验单个插件文件（体积上限在读入前判定）。
+/// 读取并校验单个插件文件（体积上限在读入前判定，路径只以文件名回显）。
 fn load_plugin_file(path: &Path) -> Result<WasmPlugin, String> {
+    let label = plugin_label(path);
     let meta =
-        std::fs::metadata(path).map_err(|e| format!("读取插件 {} 失败: {e}", path.display()))?;
+        std::fs::symlink_metadata(path).map_err(|e| format!("读取插件 {label} 失败: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("插件 {label} 不是普通文件"));
+    }
     if meta.len() > MAX_PLUGIN_BYTES {
         return Err(format!(
-            "插件 {} 体积 {} 字节，超过上限 {} 字节",
-            path.display(),
-            meta.len(),
-            MAX_PLUGIN_BYTES
+            "插件 {label} 体积 {} 字节，超过上限 {MAX_PLUGIN_BYTES} 字节",
+            meta.len()
         ));
     }
-    WasmPlugin::from_file(path).map_err(|e| e.to_string())
+    // 有限读取（metadata 与读取之间文件可能增长）：最多读上限 + 1 字节判定超限。
+    let file = std::fs::File::open(path).map_err(|e| format!("读取插件 {label} 失败: {e}"))?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_PLUGIN_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("读取插件 {label} 失败: {e}"))?;
+    if bytes.len() as u64 > MAX_PLUGIN_BYTES {
+        return Err(format!("插件 {label} 体积超过上限 {MAX_PLUGIN_BYTES} 字节"));
+    }
+    WasmPlugin::from_bytes(&bytes).map_err(|e| match e {
+        rb_core::RbError::Plugin(msg) => format!("插件 {label}: {msg}"),
+        other => map_error(other),
+    })
 }
 
 /// 构造插件展示信息：加载失败同样返回条目，由设置页显示原因。
@@ -451,10 +511,13 @@ fn plugin_info(path: &Path) -> PluginInfoDto {
 #[tauri::command]
 pub async fn list_plugins(app: tauri::AppHandle) -> Result<Vec<PluginInfoDto>, String> {
     let dir = plugins_dir(&app)?;
-    Ok(plugin_files(&dir)?
-        .iter()
-        .map(|path| plugin_info(path))
-        .collect())
+    // 逐个编译 / 校验 WASM 可能耗时，放到阻塞线程池避免卡住 tokio worker。
+    tauri::async_runtime::spawn_blocking(move || -> Result<Vec<PluginInfoDto>, String> {
+        let files = plugin_files(&dir)?;
+        Ok(files.iter().map(|path| plugin_info(path)).collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 导入插件：文件对话框选 `.wasm` → 校验 ABI / 元数据 → 原子写入插件目录。
@@ -480,35 +543,69 @@ pub async fn import_plugin(app: tauri::AppHandle) -> Result<Option<PluginInfoDto
         .ok_or_else(|| "无效的插件文件路径".to_owned())?
         .to_path_buf();
 
-    let meta = std::fs::metadata(&source).map_err(|e| format!("读取插件文件失败: {e}"))?;
+    let dir = plugins_dir(&app)?;
+    // 读取 + 编译校验 + 原子写盘都在阻塞线程池执行，不占死 tokio worker。
+    tauri::async_runtime::spawn_blocking(move || import_plugin_file(&source, &dir))
+        .await
+        .map_err(|e| e.to_string())?
+        .map(Some)
+}
+
+/// 导入一个插件文件到插件目录（同步、可单测；对话框与异步调度在命令层）。
+fn import_plugin_file(source: &Path, dir: &Path) -> Result<PluginInfoDto, String> {
+    let meta = std::fs::metadata(source).map_err(|e| format!("读取插件文件失败: {e}"))?;
     if meta.len() > MAX_PLUGIN_BYTES {
         return Err(format!(
-            "插件体积 {} 字节，超过上限 {} 字节",
-            meta.len(),
-            MAX_PLUGIN_BYTES
+            "插件体积 {} 字节，超过上限 {MAX_PLUGIN_BYTES} 字节",
+            meta.len()
         ));
     }
-    let bytes = std::fs::read(&source).map_err(|e| format!("读取插件文件失败: {e}"))?;
+    // 有限读取：不信任 metadata 与读取之间文件未变化，最多读上限 + 1 字节。
+    let file = std::fs::File::open(source).map_err(|e| format!("读取插件文件失败: {e}"))?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_PLUGIN_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("读取插件文件失败: {e}"))?;
+    if bytes.len() as u64 > MAX_PLUGIN_BYTES {
+        return Err(format!("插件体积超过上限 {MAX_PLUGIN_BYTES} 字节"));
+    }
     let plugin = WasmPlugin::from_bytes(&bytes).map_err(|e| e.to_string())?;
     let id = plugin.manifest().id.clone();
-
-    let dir = plugins_dir(&app)?;
     let target = dir.join(format!("{id}.wasm"));
-    // 原子写：先写临时文件再 rename，避免半截 WASM 留在插件目录里。
-    let tmp = dir.join(format!(".{id}.wasm.tmp"));
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("写入插件失败: {e}"))?;
-    if let Err(first) = std::fs::rename(&tmp, &target) {
-        let _ = std::fs::remove_file(&tmp);
-        // Windows 不允许 rename 覆盖已存在文件：显式替换后重试。
-        if target.exists() {
-            std::fs::remove_file(&target).map_err(|e| format!("替换旧插件失败: {e}"))?;
-            std::fs::write(&tmp, &bytes).map_err(|e| format!("写入插件失败: {e}"))?;
-            std::fs::rename(&tmp, &target).map_err(|e| format!("保存插件失败: {e}"))?;
-        } else {
-            return Err(format!("保存插件失败: {first}"));
+    write_plugin_atomic(dir, &target, &bytes)?;
+    Ok(plugin_info(&target))
+}
+
+/// 原子写入插件文件：目录内唯一临时文件 + rename，避免半截 WASM 落盘，
+/// 也避免固定临时文件名在并发导入时互相覆盖。
+fn write_plugin_atomic(dir: &Path, target: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".plugin-")
+        .suffix(".tmp")
+        .tempfile_in(dir)
+        .map_err(|e| format!("写入插件失败: {e}"))?;
+    tmp.write_all(bytes)
+        .map_err(|e| format!("写入插件失败: {e}"))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("写入插件失败: {e}"))?;
+    match tmp.persist(target) {
+        Ok(_) => Ok(()),
+        Err(persist_err) => {
+            // Windows 不允许 rename 覆盖已存在文件：显式替换后重试。
+            if target.exists() {
+                std::fs::remove_file(target).map_err(|e| format!("替换旧插件失败: {e}"))?;
+                persist_err
+                    .file
+                    .persist(target)
+                    .map(|_| ())
+                    .map_err(|e| format!("保存插件失败: {}", e.error))
+            } else {
+                Err(format!("保存插件失败: {}", persist_err.error))
+            }
         }
     }
-    Ok(Some(plugin_info(&target)))
 }
 
 /// 移除已导入的插件（按插件目录内的文件名定位）。
@@ -975,11 +1072,7 @@ pub async fn export_report(
     report: ScanReportDto,
 ) -> Result<Option<String>, String> {
     let (content, ext, filter_name): (Vec<u8>, &str, &str) = match format.as_str() {
-        "json" => (
-            serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?,
-            "json",
-            "JSON",
-        ),
+        "json" => (report_json(&report)?, "json", "JSON"),
         "md" => (report_to_markdown(&report).into_bytes(), "md", "Markdown"),
         "html" => (report_to_html(&report).into_bytes(), "html", "HTML"),
         // PDF 由 typst 本地排版生成：字体取自系统（不随包分发），缺失时报明确错误
@@ -1010,24 +1103,41 @@ pub async fn export_report(
 }
 
 /// 将扫描报告格式化为 Markdown 文本。
+///
+/// 仓库路径 / 标题等动态字段走行内转义；证据 / 建议放入按内容自适应长度的
+/// 围栏代码块（原样保留且无法闭合围栏注入 Markdown / HTML）。
 fn report_to_markdown(report: &ScanReportDto) -> String {
     let mut md = String::new();
     md.push_str("# 仓衡扫描报告\n\n");
-    md.push_str(&format!("**仓库**: {}\n", report.repo_path));
+    md.push_str(&format!(
+        "**仓库**: {}\n",
+        md_escape_inline(&report.repo_path)
+    ));
     // HTML / PDF 均有生成时间，Markdown 补齐同口径（UTC 标注），归档可追溯。
     md.push_str(&format!(
         "**生成时间**: {}\n",
         format_time_utc(report.started_at)
     ));
-    md.push_str(&format!("**引擎版本**: {}\n", report.engine_version));
+    md.push_str(&format!(
+        "**引擎版本**: {}\n",
+        md_escape_inline(&report.engine_version)
+    ));
     md.push_str(&format!("**耗时**: {}ms\n\n", report.duration_ms));
-    // 受限扫描必须如实在报告里标注，避免受限结论被当成全量结论。
+    // 受限 / 取消 / 未扫描如实标注，避免部分结论被读成完整结论（与 HTML / PDF 同口径）。
+    if report.cancelled {
+        md.push_str("**⚠ 扫描已取消（显示已完成部分）**\n\n");
+    }
     if let Some(scope) = &report.scope_note {
-        md.push_str(&format!("**⚠ {scope}**\n\n"));
+        md.push_str(&format!("**⚠ {}**\n\n", md_escape_inline(scope)));
     }
     if let Some(note) = content_skip_note(&report.content_skipped) {
-        md.push_str(&format!("**⚠ {note}**\n\n"));
+        md.push_str(&format!("**⚠ {}**\n\n", md_escape_inline(&note)));
     }
+
+    let total_text = crate::report_pdf::total_score(report)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "N/A（无覆盖维度）".to_owned());
+    md.push_str(&format!("**总分**: {total_text} / 100\n\n"));
 
     md.push_str("## 五维评分\n\n");
     for point in &report.radar_points {
@@ -1037,7 +1147,9 @@ fn report_to_markdown(report: &ScanReportDto) -> String {
             .unwrap_or_else(|| "N/A".to_string());
         md.push_str(&format!(
             "- **{}**: {}（{} 条问题）\n",
-            point.name, score, point.finding_count
+            md_escape_inline(&point.name),
+            score,
+            point.finding_count
         ));
     }
 
@@ -1049,14 +1161,87 @@ fn report_to_markdown(report: &ScanReportDto) -> String {
             md.push_str(&format!(
                 "### [{}] {}\n\n",
                 severity_cn(&f.severity),
-                f.title
+                md_escape_inline(&f.title)
             ));
+            md.push_str(&format!("- **编号**: {}\n", md_inline_code(&f.id)));
             md.push_str(&format!("- **类别**: {}\n", category_cn(&f.category)));
-            md.push_str(&format!("- **证据**: {}\n", f.evidence));
-            md.push_str(&format!("- **建议**: {}\n\n", f.suggestion));
+            md.push_str("- **证据**:\n\n");
+            md.push_str(&md_fence(&f.evidence));
+            md.push_str("\n\n");
+            md.push_str("- **建议**:\n\n");
+            md.push_str(&md_fence(&f.suggestion));
+            md.push_str("\n\n");
         }
     }
     md
+}
+
+/// Markdown 行内转义：转义可改变结构 / 注入 HTML 的字符，换行转 `<br>`。
+fn md_escape_inline(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '#' | '|' | '~' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\r' => {}
+            '\n' => out.push_str("<br>"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// 行内代码片段：围栏长度按内容中最长反引号串自适应，换行替换为空格。
+fn md_inline_code(s: &str) -> String {
+    let flat: String = s
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    let longest = longest_backtick_run(&flat);
+    let fence = "`".repeat(longest + 1);
+    if flat.starts_with('`') || flat.ends_with('`') {
+        format!("{fence} {flat} {fence}")
+    } else {
+        format!("{fence}{flat}{fence}")
+    }
+}
+
+/// 围栏代码块：围栏长度大于内容中最长反引号串（至少 3），内容无法提前闭合围栏。
+fn md_fence(text: &str) -> String {
+    let fence = "`".repeat((longest_backtick_run(text) + 1).max(3));
+    format!("{fence}text\n{text}\n{fence}")
+}
+
+/// 文本中最长的连续反引号数量。
+fn longest_backtick_run(text: &str) -> usize {
+    let mut longest = 0usize;
+    let mut current = 0usize;
+    for c in text.chars() {
+        if c == '`' {
+            current += 1;
+            longest = longest.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    longest
+}
+
+/// 导出 JSON：在 `ScanReportDto` 字段之外补 `totalScore`（与 CLI `--json` 同口径，
+/// 全部维度 N/A 时为 `null`），不改变持久化 / IPC 的 DTO 形状。
+fn report_json(report: &ScanReportDto) -> Result<Vec<u8>, String> {
+    let mut value = serde_json::to_value(report).map_err(|e| e.to_string())?;
+    if let Some(obj) = value.as_object_mut() {
+        let total = match crate::report_pdf::total_score(report) {
+            Some(score) => serde_json::Value::from(score),
+            None => serde_json::Value::Null,
+        };
+        obj.insert("totalScore".to_owned(), total);
+    }
+    serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())
 }
 
 /// 内容读取跳过的人类可读告知；没有跳过时返回 `None`（报告不出现噪音）。
@@ -1379,13 +1564,153 @@ footer {{ color:#8b95ab; font-size:12px; text-align:center; margin-top:32px; }}
 #[allow(non_snake_case)]
 mod tests {
     use super::{
-        custom_rules_json, plugin_files, plugin_info, scope_note_of, summarize_ignore,
-        valid_plugin_file_name, validate_history_json, validate_vuln_index, IGNORE_SAMPLE_LIMIT,
-        MAX_PLUGIN_BYTES,
+        custom_rules_json, import_plugin_file, plugin_files, plugin_info, scope_note_of,
+        summarize_ignore, valid_plugin_file_name, validate_history_json, validate_vuln_index,
+        IGNORE_SAMPLE_LIMIT, MAX_PLUGIN_BYTES,
     };
     use crate::dto::{CustomRuleDto, ScanConfigDto};
     use rb_core::model::finding::{Category, Severity};
     use rb_core::model::slice_meta::FileMeta;
+
+    // ---- 最小合法插件 WASM 构造器（导入成功路径用例） ---------------------
+
+    fn wasm_leb_u32(mut n: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if n == 0 {
+                return out;
+            }
+        }
+    }
+
+    fn wasm_leb_i64(mut n: i64) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let byte = (n & 0x7f) as u8;
+            n >>= 7;
+            let sign_bit = byte & 0x40 != 0;
+            let done = (n == 0 && !sign_bit) || (n == -1 && sign_bit);
+            out.push(if done { byte } else { byte | 0x80 });
+            if done {
+                return out;
+            }
+        }
+    }
+
+    fn wasm_section(id: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![id];
+        out.extend(wasm_leb_u32(payload.len() as u32));
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn wasm_vec(items: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = wasm_leb_u32(items.len() as u32);
+        for item in items {
+            out.extend_from_slice(item);
+        }
+        out
+    }
+
+    fn wasm_name(s: &str) -> Vec<u8> {
+        let mut out = wasm_leb_u32(s.len() as u32);
+        out.extend_from_slice(s.as_bytes());
+        out
+    }
+
+    fn wasm_functype(params: &[u8], results: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x60];
+        out.extend(wasm_leb_u32(params.len() as u32));
+        out.extend_from_slice(params);
+        out.extend(wasm_leb_u32(results.len() as u32));
+        out.extend_from_slice(results);
+        out
+    }
+
+    fn wasm_code_body(instrs: Vec<u8>) -> Vec<u8> {
+        let mut body = vec![0x00];
+        body.extend(instrs);
+        body.push(0x0b);
+        let mut out = wasm_leb_u32(body.len() as u32);
+        out.extend(body);
+        out
+    }
+
+    fn wasm_i32_const(value: i32) -> Vec<u8> {
+        let mut out = vec![0x41];
+        out.extend(wasm_leb_i64(value as i64));
+        out
+    }
+
+    fn wasm_i64_const(value: i64) -> Vec<u8> {
+        let mut out = vec![0x42];
+        out.extend(wasm_leb_i64(value));
+        out
+    }
+
+    /// 生成一个 ABI v1 合法插件模块：元数据声明 `id`，`rb_check` 返回空数组。
+    fn valid_plugin_wasm(id: &str) -> Vec<u8> {
+        const META_OFFSET: u32 = 4096;
+        const OUTPUT_OFFSET: u32 = 8192;
+        const INPUT_OFFSET: i32 = 12288;
+        let meta = format!(
+            r#"{{"abi":1,"id":"{id}","name":"测试插件","category":"structure","plan":[]}}"#
+        );
+        let findings = "[]";
+        let packed = |ptr: u32, len: usize| -> i64 {
+            (((ptr as u64) << 32) | (len as u64 & 0xffff_ffff)) as i64
+        };
+
+        let mut out = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let types = [
+            wasm_functype(&[0x7f], &[0x7f]),
+            wasm_functype(&[], &[0x7e]),
+            wasm_functype(&[0x7f, 0x7f], &[0x7e]),
+        ];
+        out.extend(wasm_section(1, &wasm_vec(&types)));
+        out.extend(wasm_section(
+            3,
+            &wasm_vec(&[wasm_leb_u32(0), wasm_leb_u32(1), wasm_leb_u32(2)]),
+        ));
+        out.extend(wasm_section(5, &[0x01, 0x00, 0x01]));
+        let mut exports = wasm_leb_u32(4);
+        for (name, kind, index) in [
+            ("memory", 0x02u8, 0u32),
+            ("rb_alloc", 0x00, 0),
+            ("rb_meta", 0x00, 1),
+            ("rb_check", 0x00, 2),
+        ] {
+            exports.extend(wasm_name(name));
+            exports.push(kind);
+            exports.extend(wasm_leb_u32(index));
+        }
+        out.extend(wasm_section(7, &exports));
+        let bodies = [
+            wasm_code_body(wasm_i32_const(INPUT_OFFSET)),
+            wasm_code_body(wasm_i64_const(packed(META_OFFSET, meta.len()))),
+            wasm_code_body(wasm_i64_const(packed(OUTPUT_OFFSET, findings.len()))),
+        ];
+        out.extend(wasm_section(10, &wasm_vec(&bodies)));
+        let mut data = wasm_leb_u32(2);
+        for (offset, bytes) in [
+            (META_OFFSET, meta.as_bytes()),
+            (OUTPUT_OFFSET, findings.as_bytes()),
+        ] {
+            data.push(0x00);
+            data.extend(wasm_i32_const(offset as i32));
+            data.push(0x0b);
+            data.extend(wasm_leb_u32(bytes.len() as u32));
+            data.extend_from_slice(bytes);
+        }
+        out.extend(wasm_section(11, &data));
+        out
+    }
 
     /// 构造一条工作区文件元数据（试算的输入单元）。
     fn file_meta(path: &str, size: u64) -> FileMeta {
@@ -1564,6 +1889,52 @@ mod tests {
         assert!(md.contains("未参与本次结论"), "{md}");
         // 与 HTML / PDF 同口径：Markdown 也携带生成时间（归档可追溯）
         assert!(md.contains("**生成时间**: "), "{md}");
+    }
+
+    /// Markdown 导出与 HTML / PDF / JSON 同口径：携带总分，取消扫描如实标注，
+    /// 仓库路径 / 标题等动态字段转义，证据围栏可抵御反引号闭合注入。
+    #[test]
+    fn 导出_markdown补总分取消标记并转义注入() {
+        use rb_core::model::finding::{Category, Severity};
+        let report = crate::dto::ScanReportDto::from(rb_core::model::report::ScanReport {
+            repo_path: "/tmp/a*b_[x]\n#heading".into(),
+            findings: vec![rb_core::model::finding::Finding {
+                id: "rule`id".into(),
+                severity: Severity::Warning,
+                category: Category::Structure,
+                title: "标题 *粗* #tag".into(),
+                evidence: "```\n<script>alert(1)</script>".into(),
+                suggestion: "- [x](javascript:alert(1))".into(),
+            }],
+            scores: rb_core::model::report::Scores {
+                structure: Some(100),
+                history: Some(100),
+                branches: Some(100),
+                deps: Some(100),
+                security: Some(100),
+            },
+            started_at: 1,
+            duration_ms: 2,
+            checker_timings: Vec::new(),
+            content_skipped: Default::default(),
+            engine_version: "0.5.0".into(),
+        });
+        let mut report = report;
+        report.cancelled = true;
+        let md = super::report_to_markdown(&report);
+        assert!(md.contains("**总分**: 100 / 100"), "{md}");
+        assert!(md.contains("扫描已取消（显示已完成部分）"), "{md}");
+        assert!(md.contains("a\\*b\\_\\[x\\]<br>\\#heading"), "{md}");
+        assert!(md.contains("标题 \\*粗\\* \\#tag"), "{md}");
+        assert!(md.contains("- **编号**: ``rule`id``"), "{md}");
+        // 证据含 3 个反引号：围栏自动加长到 4，内容无法提前闭合。
+        assert!(md.contains("````text\n```\n<script>"), "{md}");
+
+        // JSON 导出补齐 totalScore（与 CLI --json 同口径）。
+        let json: serde_json::Value =
+            serde_json::from_slice(&super::report_json(&report).unwrap()).unwrap();
+        assert_eq!(json.get("totalScore").and_then(|v| v.as_u64()), Some(100));
+        assert_eq!(json.get("cancelled").and_then(|v| v.as_bool()), Some(true));
     }
 
     #[test]
@@ -1794,6 +2165,105 @@ mod tests {
         let info = plugin_info(&path);
         let error = info.error.unwrap_or_default();
         assert!(error.contains("超过上限"), "{error}");
+    }
+
+    /// 隐藏文件与符号链接都不列入（也不可被移除/加载），避免目录外文件混入。
+    #[test]
+    fn 插件目录_忽略隐藏文件与符号链接() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.wasm"), b"x").unwrap();
+        std::fs::write(dir.path().join(".hidden.wasm"), b"x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("a.wasm"), dir.path().join("link.wasm"))
+            .unwrap();
+        let files = plugin_files(dir.path()).unwrap();
+        let names: Vec<String> = files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["a.wasm"]);
+    }
+
+    /// 插件加载错误只回显文件名，不泄露本机绝对路径。
+    #[test]
+    fn 插件信息_错误不回显绝对路径() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.wasm");
+        std::fs::write(&path, b"not a wasm module").unwrap();
+        let error = plugin_info(&path).error.unwrap_or_default();
+        assert!(!error.is_empty());
+        let dir_text = dir.path().to_string_lossy();
+        assert!(!error.contains(dir_text.as_ref()), "{error}");
+    }
+
+    /// 符号链接插件即使指向合法 WASM 也拒绝加载。
+    #[test]
+    fn 插件信息_符号链接拒绝加载() {
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let real = dir.path().join("real.wasm");
+            std::fs::write(&real, valid_plugin_wasm("linked-plugin")).unwrap();
+            let link = dir.path().join("link.wasm");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let info = plugin_info(&link);
+            let error = info.error.unwrap_or_default();
+            assert!(error.contains("不是普通文件"), "{error}");
+        }
+    }
+
+    /// 导入：校验通过后写入 `<id>.wasm`，无临时文件残留，重复导入覆盖同一文件。
+    #[test]
+    fn 导入插件_成功写入规范化文件名并返回信息() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let source = source_dir.path().join("picked-name.wasm");
+        std::fs::write(&source, valid_plugin_wasm("fixture-plugin")).unwrap();
+
+        let info = import_plugin_file(&source, dir.path()).unwrap();
+        assert_eq!(info.id, "fixture-plugin");
+        assert_eq!(info.file_name, "fixture-plugin.wasm");
+        assert!(info.error.is_none());
+        assert_eq!(info.categories, vec![Category::Structure]);
+        let target = dir.path().join("fixture-plugin.wasm");
+        assert!(target.is_file());
+
+        let again = import_plugin_file(&source, dir.path()).unwrap();
+        assert_eq!(again.file_name, "fixture-plugin.wasm");
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["fixture-plugin.wasm"], "不应残留临时文件");
+    }
+
+    /// 导入失败（非法 WASM）不落盘、不残留临时文件，且错误不回显源绝对路径。
+    #[test]
+    fn 导入插件_校验失败不落盘且不泄露路径() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let source = source_dir.path().join("broken.wasm");
+        std::fs::write(&source, b"not a wasm module").unwrap();
+
+        let error = import_plugin_file(&source, dir.path()).unwrap_err();
+        assert!(!error.is_empty());
+        let source_dir_text = source_dir.path().to_string_lossy();
+        assert!(!error.contains(source_dir_text.as_ref()), "{error}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// 导入超过体积上限的文件在读取前即被拒绝。
+    #[test]
+    fn 导入插件_超大文件在读取前拒绝() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let source = source_dir.path().join("huge.wasm");
+        let file = std::fs::File::create(&source).unwrap();
+        file.set_len(MAX_PLUGIN_BYTES + 1).unwrap();
+
+        let error = import_plugin_file(&source, dir.path()).unwrap_err();
+        assert!(error.contains("超过上限"), "{error}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     /// 移除接口只接受单段 `.wasm` 文件名，拒绝路径穿越与隐藏文件。

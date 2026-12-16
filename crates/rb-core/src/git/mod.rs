@@ -3,5 +3,5 @@
 mod clone;
 mod repo;
 
-pub use clone::{clone_shallow, DEFAULT_CLONE_DEPTH};
+pub use clone::{clone_shallow, clone_shallow_with_cancel, DEFAULT_CLONE_DEPTH};
 pub use repo::{GitRepo, HistoryLimit};

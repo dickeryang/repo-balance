@@ -47,6 +47,8 @@ fn main() -> ExitCode {
         return usage();
     };
     let path = PathBuf::from(p);
+    // scan-url 的报告 / 摘要以 URL 为仓库标识（临时克隆目录是实现细节）。
+    let remote_label = is_remote.then(|| path.to_string_lossy().into_owned());
 
     let mut ci = false;
     let mut json = false;
@@ -176,7 +178,7 @@ fn main() -> ExitCode {
                 ) {
                     Ok(()) => {
                         eprintln!("克隆完成，开始扫描（临时目录退出后自动清理）");
-                        run_scan(tmp.path(), &options)
+                        run_scan(tmp.path(), &options, remote_label.as_deref())
                     }
                     Err(e) => Err(e),
                 }
@@ -184,7 +186,7 @@ fn main() -> ExitCode {
             Err(e) => Err(rb_core::RbError::Io(e)),
         }
     } else {
-        run_scan(&path, &options)
+        run_scan(&path, &options, None)
     };
     match outcome {
         Ok(has_critical) => {
@@ -222,7 +224,10 @@ struct ScanOptions {
 }
 
 /// 返回 `Ok(true)` 表示存在 Critical finding（CI 应以退出码 2 标记）。
-fn run_scan(path: &Path, options: &ScanOptions) -> Result<bool> {
+///
+/// `repo_label` 非空时覆盖报告与摘要里的仓库标识（`scan-url` 传 URL，
+/// 而不是临时克隆目录路径）。
+fn run_scan(path: &Path, options: &ScanOptions, repo_label: Option<&str>) -> Result<bool> {
     let ScanOptions {
         ci,
         json,
@@ -235,7 +240,10 @@ fn run_scan(path: &Path, options: &ScanOptions) -> Result<bool> {
     } = options;
     let (ci, json, quiet) = (*ci, *json, *quiet);
     let (max_commits, since_days) = (*max_commits, *since_days);
-    let snap = GitRepo::open(path)?.snapshot()?;
+    let mut snap = GitRepo::open(path)?.snapshot()?;
+    if let Some(label) = repo_label {
+        snap.path = label.to_owned();
+    }
     let mut registry = CheckerRegistry::new();
     registry.register(Box::new(BigFilesChecker))?;
     registry.register(Box::new(SecretsChecker))?;
@@ -286,7 +294,10 @@ fn run_scan(path: &Path, options: &ScanOptions) -> Result<bool> {
         vuln_index,
         ..Default::default()
     };
-    let report = scan_with_progress(path, &registry, None, None, &config)?;
+    let mut report = scan_with_progress(path, &registry, None, None, &config)?;
+    if let Some(label) = repo_label {
+        report.repo_path = label.to_owned();
+    }
 
     let critical_count = report
         .findings

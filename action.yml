@@ -12,7 +12,7 @@ inputs:
     required: false
     default: '.'
   args:
-    description: '附加 CLI 参数，如 --max-commits 500 / --since-days 180 / --rules ci/rules.json'
+    description: '附加 CLI 参数，如 --max-commits 500 / --since-days 180 / --rules ci/rules.json / --vuln-db ci/vuln.jsonl / --plugin ci/plugin.wasm'
     required: false
     default: ''
   cli-version:
@@ -95,8 +95,16 @@ runs:
         set -euo pipefail
         report="repobalance-report.json"
         code=0
-        # shellcheck disable=SC2086
-        "$RB_BIN" scan "$RB_PATH" --json $RB_ARGS > "$report" || code=$?
+        # 用 shlex 解析 args（支持带空格的路径 / 引号），逐项作为独立参数传入。
+        args=()
+        while IFS= read -r -d '' tok; do
+          args+=("$tok")
+        done < <(python3 -c '
+        import shlex, sys
+        for t in shlex.split(sys.argv[1]):
+            sys.stdout.write(t + "\0")
+        ' "$RB_ARGS")
+        "$RB_BIN" scan "$RB_PATH" --json "${args[@]}" > "$report" || code=$?
         if [[ "$code" -eq 1 ]]; then
           echo "::error::rb 体检运行出错（仓库无法打开 / 参数非法等），详见上方日志"
           exit 1

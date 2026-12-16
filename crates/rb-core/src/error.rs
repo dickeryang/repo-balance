@@ -34,4 +34,8 @@ pub enum RbError {
     /// WASM 检查器插件非法或执行失败（元数据 / ABI / 沙箱限制 / 输出格式）。
     #[error("插件错误: {0}")]
     Plugin(String),
+
+    /// 用户取消了扫描（远程克隆等扫描前阶段被中止）。
+    #[error("扫描已取消")]
+    Cancelled,
 }

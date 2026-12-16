@@ -26,7 +26,7 @@
 | 忽略规则 | ✅ | `.repobalance-ignore` + 否定规则；内置默认忽略 `target/`、`node_modules/` 等构建目录（可 `!` 否定） |
 | 忽略规则编辑器 | ✅ | 设置页选定仓库后直接读写 `.repobalance-ignore`（原子写）；「试算」不落盘求值（口径与扫描同源）并给出被忽略文件数 / 占比 / 体积与样本；静态检查「写了却不会生效」的规则；CLI `rb ignore <path>` 同口径只读校验；见 [`ignore-rules.md`](ignore-rules.md) |
 | 扫描编排 | ✅ | 进度事件（snapshot/workdir/history/check/done，check 逐检查器带 finding 数）、取消、部分报告 |
-| 报告导出 | ✅ | JSON / Markdown / HTML（自包含，内联 SVG 雷达图）/ PDF（typst 排版），evidence 掩码 |
+| 报告导出 | ✅ | JSON / Markdown / HTML（自包含，内联 SVG 雷达图）/ PDF（typst 排版），四格式口径一致（总分、取消标记、范围 / 内容跳过说明），evidence 掩码 |
 | PDF 导出 | ✅ | typst 0.13（Apache-2.0）排版 A4 报告 + 原生 polygon 雷达图（svg2pdf 无 text feature，不嵌 SVG）；系统 CJK 字体（不随包分发、不联网），缺失时给出各平台安装指引；时间标注 UTC；CI Linux 装 `fonts-noto-cjk` |
 | 大仓库性能闸门 | ✅ | 历史遍历支持「最多 N 个提交」/「最近 N 天」（CLI `--max-commits` / `--since-days`，GUI「历史范围」分组）；受限扫描在 CLI / 报告页 / 导出中如实标注 |
 | 扫描规模预估 | ✅ | `scan_estimate` 返回提交数/文件数/体积（精确）+ 历史对象数与耗时（采样外推）；连接页四档展示并给出建议限制 |
@@ -48,7 +48,7 @@
 | AtomGit 露出 | ✅ | README 顶部 G-Star+Star+Fork+Download 徽章、托管与同步章节、AtomGit logo |
 | 离线漏洞库管理 | ✅ | 设置页可导入 JSONL 索引并查看状态（条目数 / 更新时间 / 体积）；先验后写（解析失败或空库拒绝落盘），保持纯离线不做联网更新 |
 | 设置页独立化 | ✅ | 检查器开关 / 阈值 / 历史范围 / 自定义规则 / 忽略规则编辑器拆出为独立设置页（视图 6，顶栏「设置」），连接页只留选仓库与规模预估；配置全局生效、存本机（唯一写入被检查仓库的是用户保存的 `.repobalance-ignore`） |
-| 前端单元测试 | ✅ | Vitest（node 环境 + 内存 `localStorage`，零 DOM 依赖）：覆盖配置持久化 / 历史合并与迁移 / 评分口径 / 趋势聚合 / 批量调度状态机 / 忽略规则编辑器纯函数 / 更新流程状态机（44 用例），已接入 CI 质量门禁 |
+| 前端单元测试 | ✅ | Vitest（node 环境 + 内存 `localStorage`，零 DOM 依赖）：覆盖配置持久化 / 历史合并与迁移 / 评分口径 / 趋势聚合 / 批量调度状态机 / 取消与重置竞态 / 忽略规则编辑器纯函数 / 更新流程状态机（58 用例），已接入 CI 质量门禁 |
 | 应用内更新 | ✅ | `tauri-plugin-updater` + minisign 验签：设置页手动检查、展示说明与下载进度、安装后重启；**默认不联网**（无后台轮询），可选「启动时自动检查」；发布流水线按签名私钥产出 `.sig` 与 `latest.json`，密钥缺失时降级为「仅手动下载」并给出 warning |
 | 分发清单与发布说明 | ✅ | `scripts/gen-packaging-manifests.sh` 按真实资产 SHA-256 生成 Homebrew Cask / Scoop / WinGet 清单并附到 Release（推送 tap / bucket / winget-pkgs 仍由维护者提 PR，见 [`distribution.md`](distribution.md)）；`scripts/release-notes.sh` 从 CHANGELOG 提取 Release 正文，缺小节时回退通用文案；Windows 额外产出便携 zip 供 Scoop 使用 |
 | 官方 GitHub Action | ✅ | `uses: dickeryang/repo-balance@v0` 一行接入：Release 内预编译 CLI 本地体检（composite，非 docker），Critical 失败 + 可选 PR 原位评论 + `total-score` 等输出；三平台 CLI 产物随 Release 分发 |
@@ -106,7 +106,7 @@
 - [x] **大仓库性能**
   - 历史遍历增加 `--max-commits` / `--since-days` 限制（GUI「历史范围」分组，两者可叠加取交集）；
   - 扫描前展示规模预估（提交数/文件数/体积为精确值，历史对象数与耗时为采样外推）；
-  - 受限扫描在 CLI、报告页、Markdown / HTML 导出中如实标注范围。
+  - 受限扫描在 CLI、报告页与 Markdown / HTML / PDF 导出中如实标注范围。
 - [x] **历史导入导出入口**
   - 历史页头部新增「导入 / 导出」按钮；
   - 导入：文件对话框选 JSON → Rust 侧校验顶层为数组 → 前端按 id 合并去重（现有条目优先）→ 提示新增条数；
@@ -214,11 +214,13 @@
   - 元数据校验（ABI、id、维度、切片计划）与输出校验（维度必须已声明、字段长度、
     条数上限、id 统一加 `plugin.<id>.` 命名空间并去重排序）；
   - 资源上限：单次调用 50M 指令燃料、64 MiB 线性内存、8 MiB 输出、1000 条结论；
-    超限 / 陷阱只让本插件失败（运行期转一条 Info 结论），不中断整次扫描；
+    超限 / 陷阱只让本插件失败（运行期转一条 `plugin.<id>.host.error` 的 Info 结论且
+    不计入维度覆盖度），不中断整次扫描；
   - CLI `--plugin FILE`（可重复）+ `rb plugin FILE` 只读校验；桌面端设置页导入 / 列表 /
-    移除，插件存于应用数据目录，不写入被检查仓库；加载失败在扫描启动前明确报错；
-  - 插件作者文档见 [`plugins.md`](plugins.md)；13 个沙箱 / ABI 用例 + 桌面端插件目录
-    与路径穿越用例。
+    移除（忽略隐藏文件与符号链接、有限读取、错误不回显绝对路径、原子写入），插件存于
+    应用数据目录，不写入被检查仓库；加载失败在扫描启动前明确报错；
+  - 插件作者文档见 [`plugins.md`](plugins.md)；22 个沙箱 / ABI 用例 + 10 个桌面端插件
+    目录 / 体积 / 路径穿越 / 导入用例。
 - [ ] **团队报告协作（Report as Code）**
   - 报告存入团队 Git 仓库，整改项经 PR 评审闭环；
   - 可选加密分享链接作为云增值，默认保持纯本地。

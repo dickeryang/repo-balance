@@ -35,10 +35,21 @@ impl ScanState {
     }
 
     /// 领取扫描权：返回本轮代际号与专属取消标志；已有扫描在跑时返回 Err。
+    ///
+    /// 已置取消标志、但尚未收尾退出的旧轮次可以被新扫描取代：取消是用户明确
+    /// 意图，若仍报「已有扫描正在进行」，快速「取消 → 立即重扫」会偶发失败。
+    /// 代际号递增后，旧轮 `finish_scan(旧代)` 不会清理新轮状态，旧轮迟到
+    /// 事件也由前端代际过滤丢弃。
     pub fn begin_scan(&self) -> Result<(u64, Arc<AtomicBool>), String> {
         let mut slot = self.lock();
         if slot.scanning {
-            return Err("已有扫描正在进行，请先等待完成或取消".to_owned());
+            let superseded_cancelled = slot
+                .cancel_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst));
+            if !superseded_cancelled {
+                return Err("已有扫描正在进行，请先等待完成或取消".to_owned());
+            }
         }
         slot.scanning = true;
         slot.generation += 1;
@@ -118,6 +129,23 @@ mod tests {
         assert!(state.begin_scan().is_err(), "已有扫描时不得再领取");
         assert!(state.cancel_scan(gen + 1).is_err(), "错误代际取消应拒绝");
         assert!(!state.finish_scan(gen), "未取消的扫描收尾应返回 false");
+    }
+
+    #[test]
+    fn 已取消但未退出的旧轮可被新扫描取代() {
+        let state = ScanState::new();
+        let (gen1, flag1) = state.begin_scan().expect("首轮领取成功");
+        state.cancel_scan(gen1).expect("取消首轮");
+        // 首轮尚未 finish（取消响应有延迟）时即可领新一轮，不再报占用。
+        let (gen2, flag2) = state.begin_scan().expect("取消后的旧轮不得阻塞新扫描");
+        assert!(gen2 > gen1);
+        assert!(flag1.load(Ordering::SeqCst), "旧轮取消标志应保持置位");
+        assert!(!flag2.load(Ordering::SeqCst), "新轮取消标志必须全新");
+        // 旧轮迟到收尾不得清掉新轮状态。
+        assert!(!state.finish_scan(gen1));
+        assert!(state.cancel_scan(gen2).is_ok(), "新轮仍应处于可取消状态");
+        assert!(state.finish_scan(gen2));
+        assert!(state.cancel_scan(gen2).is_err(), "结束后再取消应拒绝");
     }
 
     #[test]

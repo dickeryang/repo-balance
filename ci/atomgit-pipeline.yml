@@ -30,8 +30,13 @@ repo-balance:
   image: rust:latest
   script:
     - cargo build --release -p rb-core
-    - ./target/release/rb scan . --ci
+    - |
+      status=0
+      ./target/release/rb scan . --json > repo-balance-report.json || status=$?
+      cat repo-balance-report.json
+      exit $status
   artifacts:
+    when: always
     paths:
       - repo-balance-report.json
   allow_failure: false

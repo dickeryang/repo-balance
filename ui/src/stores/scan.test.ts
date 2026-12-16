@@ -12,7 +12,7 @@
  */
 import { beforeEach, describe, expect, it, vi, type Mock } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
-import type { Finding, HistoryEntry, RepoSnapshot, ScanReport, ScanConfig, Severity } from '../types/models'
+import type { Finding, HistoryEntry, RepoSnapshot, ScanDoneEvent, ScanErrorEvent, ScanReport, ScanConfig, Severity } from '../types/models'
 import {
   HISTORY_MAX,
   loadConfig,
@@ -42,14 +42,14 @@ vi.mock('../ipc/commands', () => ({
 
 vi.mock('../ipc/events', () => {
   const handlers: {
-    done: ((report: ScanReport) => void) | null
+    done: ((payload: ScanDoneEvent) => void) | null
     progress: ((progress: unknown) => void) | null
-    error: ((message: string) => void) | null
+    error: ((payload: ScanErrorEvent) => void) | null
   } = { done: null, progress: null, error: null }
   const unlisten = async () => undefined
   return {
     __handlers: handlers,
-    onScanDone: (cb: (report: ScanReport) => void) => {
+    onScanDone: (cb: (payload: ScanDoneEvent) => void) => {
       handlers.done = cb
       return Promise.resolve(unlisten)
     },
@@ -57,8 +57,7 @@ vi.mock('../ipc/events', () => {
       handlers.progress = cb
       return Promise.resolve(unlisten)
     },
-    onScanCancelled: () => Promise.resolve(unlisten),
-    onScanError: (cb: (message: string) => void) => {
+    onScanError: (cb: (payload: ScanErrorEvent) => void) => {
       handlers.error = cb
       return Promise.resolve(unlisten)
     },
@@ -72,8 +71,9 @@ import * as events from '../ipc/events'
 const scanHandlers = (
   events as unknown as {
     __handlers: {
-      done: ((report: ScanReport) => void) | null
-      error: ((message: string) => void) | null
+      done: ((payload: ScanDoneEvent) => void) | null
+      progress: ((progress: Record<string, unknown>) => void) | null
+      error: ((payload: ScanErrorEvent) => void) | null
     }
   }
 ).__handlers
@@ -169,11 +169,11 @@ function installStartScanMock() {
     const round = rounds.shift()
     if (!round) throw new Error(`未预置 ${path} 的扫描结果`)
     if (round.kind === 'error') {
-      scanHandlers.error?.(round.error)
-      return
+      scanHandlers.error?.({ generation, error: round.error })
+      return generation
     }
     if (round.kind === 'done') {
-      scanHandlers.done?.(round.report)
+      scanHandlers.done?.({ generation, report: round.report })
     }
     // hang：不推送事件，等待 resetToConnect / 取消把它收尾
     return generation
@@ -188,9 +188,11 @@ beforeEach(() => {
   beforeRound = null
   scanHandlers.done = null
   scanHandlers.error = null
+  scanHandlers.progress = null
   vi.clearAllMocks()
   ;(ipc.loadScanHistory as Mock).mockResolvedValue(null)
   ;(ipc.saveScanHistory as Mock).mockResolvedValue(undefined)
+  ;(ipc.startRemoteScan as Mock).mockResolvedValue(100)
   installStartScanMock()
   setActivePinia(createPinia())
 })
@@ -228,6 +230,23 @@ describe('配置', () => {
     expect(cfg.zombieBranchDays).toBe(90)
     expect(cfg.customRules).toEqual([])
     expect(cfg.enabledCheckers.length).toBeGreaterThan(0)
+  })
+
+  it('loadConfig_阈值0与非对象配置归一化回默认', () => {
+    localStorage.setItem(
+      'rb-scan-config',
+      JSON.stringify({ bigFileThreshold: 0, zombieBranchDays: 0, customRules: null }),
+    )
+    const zero = loadConfig()
+    expect(zero.bigFileThreshold).toBe(1_048_576)
+    expect(zero.zombieBranchDays).toBe(90)
+    expect(zero.customRules).toEqual([])
+
+    localStorage.setItem('rb-scan-config', '"oops"')
+    const odd = loadConfig()
+    expect(odd.bigFileThreshold).toBe(1_048_576)
+    expect(odd.zombieBranchDays).toBe(90)
+    expect(odd.enabledCheckers.length).toBeGreaterThan(0)
   })
 })
 
@@ -537,8 +556,8 @@ describe('批量体检', () => {
 
     expect(store.currentView).toBe(1)
     expect(store.batchRunning).toBe(false)
-    expect(store.batchItems[0].status).toBe('failed')
-    expect(store.batchItems[0].error).toContain('中止')
+    expect(store.batchItems[0].status).toBe('skipped')
+    expect(store.batchItems[0].error).toBeNull()
     expect(store.batchItems[1].status).toBe('skipped')
   })
 
@@ -627,7 +646,7 @@ describe('远程体检', () => {
     const store = await freshStore()
     await store.startRemoteScan('https://example.com/u/r.git')
 
-    scanHandlers.done?.(makeReport('https://example.com/u/r.git'))
+    scanHandlers.done?.({ generation: 100, report: makeReport('https://example.com/u/r.git') })
 
     expect(store.currentView).toBe(3)
     expect(store.isScanning).toBe(false)
@@ -684,7 +703,7 @@ describe('扫描防重入', () => {
 })
 
 describe('代际取消', () => {
-  it('取消带上本轮代际号_重置后旧代际失效', async () => {
+  it('取消带上本轮代际号_重置后取消后端并失效旧代际', async () => {
     primeRounds([{ kind: 'hang' }])
     const store = await freshStore()
 
@@ -694,10 +713,142 @@ describe('代际取消', () => {
     await store.cancelScan()
     expect(ipc.cancelScan).toHaveBeenCalledWith(1)
 
+    ;(ipc.cancelScan as Mock).mockClear()
     store.resetToConnect()
+    expect(ipc.cancelScan).toHaveBeenCalledWith(1)
     await store.cancelScan()
-    // 重置后代际号清空：不会被旧代取消命中新一轮
-    expect(ipc.cancelScan).toHaveBeenLastCalledWith(0)
+    // 重置后无在途扫描：不得再发代际 0 的无效取消
+    expect(ipc.cancelScan).toHaveBeenCalledTimes(1)
+  })
+
+  it('取消在代际号返回前发出_代际号到达后补发取消', async () => {
+    const store = await freshStore()
+    let resolveStart!: (generation: number) => void
+    ;(ipc.startScan as Mock).mockImplementationOnce(
+      () => new Promise<number>((resolve) => { resolveStart = resolve }),
+    )
+
+    void store.startScan('/repos/a')
+    expect(store.isScanning).toBe(true)
+    await store.cancelScan()
+    expect(ipc.cancelScan).not.toHaveBeenCalled()
+    expect(store.isCancelled).toBe(true)
+
+    resolveStart(7)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(ipc.cancelScan).toHaveBeenCalledWith(7)
+  })
+
+  it('启动中重置_代际号到达后立即取消已放弃的后端扫描', async () => {
+    const store = await freshStore()
+    let resolveStart!: (generation: number) => void
+    ;(ipc.startScan as Mock).mockImplementationOnce(
+      () => new Promise<number>((resolve) => { resolveStart = resolve }),
+    )
+
+    void store.startScan('/repos/a')
+    store.resetToConnect()
+    expect(ipc.cancelScan).not.toHaveBeenCalled()
+
+    resolveStart(5)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(ipc.cancelScan).toHaveBeenCalledWith(5)
+  })
+
+  it('重置取消旧扫描后_新扫描等待取消落地再发起', async () => {
+    primeRounds([{ kind: 'hang' }, { kind: 'done', report: makeReport('/repos/b') }])
+    const store = await freshStore()
+    let resolveCancel!: () => void
+    ;(ipc.cancelScan as Mock).mockImplementationOnce(
+      () => new Promise<void>((resolve) => { resolveCancel = resolve }),
+    )
+
+    void store.startScan('/repos/a')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    store.resetToConnect()
+    expect(ipc.cancelScan).toHaveBeenCalledWith(1)
+
+    void store.startScan('/repos/b')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(ipc.startScan).toHaveBeenCalledTimes(1)
+
+    resolveCancel()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(ipc.startScan).toHaveBeenCalledTimes(2)
+    expect(startedPaths).toEqual(['/repos/a', '/repos/b'])
+  })
+
+  it('旧代迟到事件被丢弃_不污染新一轮', async () => {
+    const store = await freshStore()
+    ;(ipc.startScan as Mock)
+      .mockImplementationOnce(async () => 10)
+      .mockImplementationOnce(async () => 11)
+
+    await store.startScan('/repos/a')
+    store.resetToConnect()
+    await store.startScan('/repos/b')
+
+    // 被取代旧轮（代际 10）的迟到事件一律丢弃
+    scanHandlers.progress?.({
+      generation: 10,
+      stage: 'check',
+      checkerId: 'big-files',
+      done: 0,
+      total: 1,
+      findingCount: null,
+    })
+    scanHandlers.done?.({ generation: 10, report: makeReport('/repos/a') })
+    scanHandlers.error?.({ generation: 10, error: '旧轮错误' })
+    expect(store.isScanning).toBe(true)
+    expect(store.progress).toBeNull()
+    expect(store.report).toBeNull()
+    expect(store.repoError).toBeNull()
+
+    // 本轮（代际 11）事件正常应用
+    scanHandlers.progress?.({
+      generation: 11,
+      stage: 'history',
+      done: 1,
+      total: 2,
+      findingCount: null,
+    })
+    scanHandlers.done?.({ generation: 11, report: makeReport('/repos/b') })
+    expect(store.progress?.stage).toBe('history')
+    expect(store.report?.repoPath).toBe('/repos/b')
+    expect(store.isScanning).toBe(false)
+  })
+
+  it('代际号返回前到达的事件_按代际过滤只应用本轮', async () => {
+    const store = await freshStore()
+    let resolveStart!: (generation: number) => void
+    ;(ipc.startScan as Mock).mockImplementationOnce(
+      () => new Promise<number>((resolve) => { resolveStart = resolve }),
+    )
+
+    void store.startScan('/repos/new')
+    // 启动命令尚未返回代际号：旧代（9）与新代（10）事件先到，必须按代际区分
+    scanHandlers.progress?.({
+      generation: 9,
+      stage: 'snapshot',
+      done: 0,
+      total: 1,
+      findingCount: null,
+    })
+    scanHandlers.progress?.({
+      generation: 10,
+      stage: 'history',
+      done: 1,
+      total: 2,
+      findingCount: null,
+    })
+    scanHandlers.done?.({ generation: 9, report: makeReport('/repos/old') })
+    scanHandlers.done?.({ generation: 10, report: makeReport('/repos/new') })
+
+    resolveStart(10)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(store.progress?.stage).toBe('history')
+    expect(store.report?.repoPath).toBe('/repos/new')
+    expect(store.isScanning).toBe(false)
   })
 })
 

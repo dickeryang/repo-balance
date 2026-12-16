@@ -3,6 +3,7 @@
 //! 本模块是克隆唯一入口，`git2` 类型不逃逸出 [`git`] 模块。
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::RbError;
 use crate::Result;
@@ -13,7 +14,8 @@ pub const DEFAULT_CLONE_DEPTH: i32 = 1;
 /// 把远程仓库浅克隆到 `dest`（须为空目录）。
 ///
 /// `depth` 为浅克隆深度（`1` = 只取最新一次提交）；非正数按默认深度处理。
-/// 凭证走当前环境的默认策略（SSH agent / 凭证助手），本 crate 不管理凭证。
+/// 凭证策略：不弹交互式凭证输入、不读取或保存凭证；HTTPS 传输依赖环境
+/// 已配置的证书与系统能力。
 ///
 /// 注意：libgit2 的本地文件传输不支持浅抓取（shallow fetch），因此
 /// 本地路径源回退为全量克隆——浅克隆语义只对网络 URL 生效。
@@ -24,6 +26,17 @@ pub const DEFAULT_CLONE_DEPTH: i32 = 1;
 /// 这类失败会给出「改用 HTTPS」的可执行提示，而不是原样抛出 libgit2 的
 /// `unsupported URL protocol`。
 pub fn clone_shallow(url: &str, dest: &Path, depth: i32) -> Result<()> {
+    clone_shallow_with_cancel(url, dest, depth, None)
+}
+
+/// 与 [`clone_shallow`] 同口径，`cancel_flag` 置位后尽快中止传输并返回
+/// [`RbError::Cancelled`]（网络克隆可能耗时较长，取消不应等它自然结束）。
+pub fn clone_shallow_with_cancel(
+    url: &str,
+    dest: &Path,
+    depth: i32,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<()> {
     let depth = if depth <= 0 {
         DEFAULT_CLONE_DEPTH
     } else {
@@ -35,6 +48,10 @@ pub fn clone_shallow(url: &str, dest: &Path, depth: i32) -> Result<()> {
     callbacks.credentials(|_url, _user, _cred| {
         Err(git2::Error::from_str("远程克隆不支持交互式凭证输入"))
     });
+    if let Some(flag) = cancel_flag {
+        callbacks.transfer_progress(move |_| !flag.load(Ordering::Relaxed));
+        callbacks.sideband_progress(move |_| !flag.load(Ordering::Relaxed));
+    }
     let mut fetch = git2::FetchOptions::new();
     fetch.remote_callbacks(callbacks);
     if !is_local_path(url) {
@@ -43,6 +60,9 @@ pub fn clone_shallow(url: &str, dest: &Path, depth: i32) -> Result<()> {
     let mut builder = git2::build::RepoBuilder::new();
     builder.fetch_options(fetch);
     if let Err(e) = builder.clone(url, dest) {
+        if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(RbError::Cancelled);
+        }
         // SSH 传输未编译进来：libgit2 只给一句 `unsupported URL protocol`，
         // 用户据此无从下手，这里替换成「该怎么做」的提示。
         if is_ssh_url(url) {
@@ -52,6 +72,9 @@ pub fn clone_shallow(url: &str, dest: &Path, depth: i32) -> Result<()> {
             )));
         }
         return Err(RbError::Git(format!("克隆 {url} 失败: {e}")));
+    }
+    if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(RbError::Cancelled);
     }
     Ok(())
 }
