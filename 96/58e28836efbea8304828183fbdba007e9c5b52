@@ -1,0 +1,27 @@
+docs/roadmap.md
+  s_337480b8f74581::t_2414c5ea9dc931 9,74
+  s_337480b8f74581::t_e66116236a3acf 60,65-73,75-122,283
+  s_337480b8f74581::t_58a489cdc3e77a 5
+README.md
+  s_337480b8f74581::t_7ce1e0a29efaf5 299-301,309-312,333
+  s_337480b8f74581::t_9c68308e751f06 296,298,302-308,313-332,334-336
+README_EN.md
+  s_337480b8f74581::t_55e6c214a0c7a9 313-315,323-326,347
+  s_337480b8f74581::t_3fda55c7e5be32 310,312,316-322,327-346,348-350
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9658e28836efbea8304828183fbdba007e9c5b52",
+  "prompts": {},
+  "sessions": {
+    "s_337480b8f74581": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d6e6795c6ffetYARp6fMd3Kowq",
+        "model": "deepseek-v4.1-flash-free"
+      },
+      "human_author": "dickeryang <dickeryang@foxmail.com>"
+    }
+  }
+}
