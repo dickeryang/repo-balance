@@ -28,6 +28,20 @@ ignore = [
     #      锁定 0 个包（被 gtk 0.18 约束），非本项目可单方解决。
     # 复核时机：Tauri 升级 gtk-rs 依赖后删除本条并重新评估。
     "RUSTSEC-2024-0429",
+    # RUSTSEC-2026-0194 / RUSTSEC-2026-0195：quick-xml 0.36.2 的 XML 解析
+    # 拒绝服务（重复属性检查 O(N²) 与命名空间声明无界分配）。
+    # 处置依据：
+    #   1) 来自桌面端 PDF 导出链 typst 0.13 → typst-library → hayagriva →
+    #      citationberg，本项目生成的 Typst 报告模板不使用参考文献 / CSL
+    #      样式，应用内不会用 quick-xml 解析外部或用户可控的 XML；rb-core /
+    #      CLI 不依赖 typst；
+    #   2) 修复需 quick-xml >= 0.41，而当前上游 citationberg 最新版（0.7.0，
+    #      被 hayagriva 0.10 / typst 0.15 使用）仍约束 quick-xml ^0.38.1，
+    #      且 typst 0.15 要求 Rust 1.92（高于本仓库 MSRV 1.88），无法通过
+    #      升级依赖解决。
+    # 复核时机：citationberg 将 quick-xml 升级到 >= 0.41 后删除本条并重新评估。
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
 ]
 
 [licenses]
