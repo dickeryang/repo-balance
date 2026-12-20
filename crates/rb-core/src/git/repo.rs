@@ -597,7 +597,9 @@ impl GitRepo {
         }
         // 限流时窗口最旧提交的父树落在窗口之外：其中已存在的 blob 不能把
         // 「首次引入」记在该边界提交上，否则会凭空制造「超大提交」等假阳性。
-        let preexisting = self.preexisting_blob_keys(commit_oids.first(), limit);
+        // 浅克隆边界提交同样没有本地父树，按同一口径保守排除。
+        let mut preexisting = self.preexisting_blob_keys(commit_oids.first(), limit);
+        preexisting.extend(self.shallow_preexisting_blob_keys());
 
         let mut processed_commits = 0usize;
         let mut batch_results: Vec<Vec<(String, String, u64, CommitSummary)>> = Vec::new();
@@ -723,7 +725,8 @@ impl GitRepo {
         if let Some(cb) = on_progress {
             cb(0, total_commits);
         }
-        let preexisting = self.preexisting_blob_keys(commit_oids.first(), limit);
+        let mut preexisting = self.preexisting_blob_keys(commit_oids.first(), limit);
+        preexisting.extend(self.shallow_preexisting_blob_keys());
 
         let mut processed_commits = 0usize;
         // 已见 (路径, blob) 集合：时间正序遍历，首见即「首次引入」。
@@ -854,6 +857,36 @@ impl GitRepo {
             if let Ok(tree) = parent.tree() {
                 collect_tree_blob_keys(&self.repo, tree.id(), "", &mut keys);
             }
+        }
+        keys
+    }
+
+    /// 浅克隆边界提交的整棵树 blob 集合（同为「窗口前已存在」口径）。
+    ///
+    /// 浅克隆（如 CI 默认 `fetch-depth: 1`、远程体检 `--depth`）只保留有限
+    /// 深度，边界提交的父对象不在本地，无法像限流窗口那样读取父树来排除
+    /// 窗口外已存在的 blob。若把边界提交的整棵树都记为首次引入，会把仓库
+    /// 全部文件归到边界提交上，凭空制造「超大提交」等 Critical 假阳性。
+    /// 因此把 `.git/shallow` 列出的边界提交整棵树视为已存在（保守排除）。
+    fn shallow_preexisting_blob_keys(&self) -> HashSet<(String, String)> {
+        let mut keys = HashSet::new();
+        if !self.repo.is_shallow() {
+            return keys;
+        }
+        let Ok(content) = std::fs::read_to_string(self.repo.commondir().join("shallow")) else {
+            return keys;
+        };
+        for line in content.lines() {
+            let Ok(oid) = git2::Oid::from_str(line.trim()) else {
+                continue;
+            };
+            let Ok(commit) = self.repo.find_commit(oid) else {
+                continue;
+            };
+            let Ok(tree) = commit.tree() else {
+                continue;
+            };
+            collect_tree_blob_keys(&self.repo, tree.id(), "", &mut keys);
         }
         keys
     }
@@ -1360,6 +1393,36 @@ mod tests {
             .min_by_key(|b| b.first_commit.time)
             .unwrap();
         assert_eq!(earliest.first_commit.summary, "first");
+    }
+
+    /// ⑫b 浅克隆边界提交：整棵树按「窗口前已存在」排除，不把全部文件归给边界提交。
+    #[test]
+    fn 历史采集_浅克隆边界提交不误归因整棵树() {
+        let mut t = TestRepo::init();
+        let boundary = t.commit(&[("a.txt", b"1"), ("b.txt", b"1")], "boundary");
+        let child = t.commit(&[("a.txt", b"2"), ("c.txt", b"1")], "child");
+        std::fs::write(t.path().join(".git/shallow"), format!("{boundary}\n")).unwrap();
+        let git = GitRepo::open(t.path()).unwrap();
+
+        let blobs = git
+            .history_blob_metas(64, None, None, &HistoryLimit::default())
+            .unwrap();
+        assert!(!blobs.is_empty(), "子提交新增/变更的 blob 仍应采集");
+        assert!(
+            blobs.iter().all(|b| b.first_commit.id == child.to_string()),
+            "边界提交整棵树不应记为首见: {blobs:?}"
+        );
+        let mut paths: Vec<&str> = blobs.iter().map(|b| b.path.as_str()).collect();
+        paths.sort();
+        assert_eq!(paths, vec!["a.txt", "c.txt"]);
+
+        // 内容视图与元数据视图同口径
+        let contents = git
+            .history_file_contents(64, 1024, 1024, None, None, &HistoryLimit::default())
+            .unwrap();
+        let mut cpaths: Vec<&str> = contents.iter().map(|f| f.path.as_str()).collect();
+        cpaths.sort();
+        assert_eq!(cpaths, vec!["a.txt", "c.txt"]);
     }
 
     /// ⑬ 历史采集：batch_size=1 注入，结果与整批一致（并行分批无丢失无重复）。

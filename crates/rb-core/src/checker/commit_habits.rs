@@ -518,6 +518,24 @@ mod tests {
         );
     }
 
+    /// 端到端：浅克隆边界提交（CI 默认 fetch-depth=1）不把整仓文件误报为超大提交。
+    #[test]
+    fn 端到端_浅克隆边界提交不误报超大提交() {
+        let mut t = TestRepo::init();
+        let files: Vec<(String, &[u8])> = (0..60)
+            .map(|i| (format!("f{i}.txt"), b"x".as_slice()))
+            .collect();
+        let refs: Vec<(&str, &[u8])> = files.iter().map(|(p, c)| (p.as_str(), *c)).collect();
+        let boundary = t.commit(&refs, "init snapshot");
+        t.commit(&[("f0.txt", b"updated")], "one change");
+        std::fs::write(t.path().join(".git/shallow"), format!("{boundary}\n")).unwrap();
+
+        let mut registry = CheckerRegistry::new();
+        registry.register(Box::new(CommitHabitsChecker)).unwrap();
+        let report = scan(t.path(), &registry).unwrap();
+        assert!(report.findings.is_empty(), "{:?}", report.findings);
+    }
+
     /// 端到端：一次提交 60 个文件 → 超大提交 Warning。
     #[test]
     fn 端到端_超大提交命中() {
