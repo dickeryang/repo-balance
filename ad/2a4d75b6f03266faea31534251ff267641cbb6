@@ -1,0 +1,50 @@
+README_EN.md
+  s_337480b8f74581::t_705c01957d4492 334,336,338,341,348,350,358-363
+  s_337480b8f74581::t_b092c46ac48a82 364
+ui/package.json
+  s_337480b8f74581::t_5e61c0e950dd88 3
+Cargo.toml
+  s_337480b8f74581::t_5e61c0e950dd88 8
+README.md
+  s_337480b8f74581::t_705c01957d4492 320,322,324,327,334,336,344-349
+  s_337480b8f74581::t_ead337bcc803c3 350
+CHANGELOG.md
+  s_337480b8f74581::t_705c01957d4492 7,20,45,49-52,55,175,301
+docs/ci-integration.md
+  s_337480b8f74581::t_78019f4dc58d40 50,243,253,255,301,333
+docs/distribution.md
+  s_337480b8f74581::t_78019f4dc58d40 242
+docs/ignore-rules.md
+  s_337480b8f74581::t_78019f4dc58d40 56
+docs/plugins.md
+  s_337480b8f74581::t_78019f4dc58d40 7
+CITATION.cff
+  s_337480b8f74581::t_5e61c0e950dd88 17
+  s_337480b8f74581::t_68611723f70885 18
+action.yml
+  s_337480b8f74581::t_68611723f70885 19,142,146
+crates/rb-app/tauri.conf.json
+  s_337480b8f74581::t_5e61c0e950dd88 4
+docs/roadmap.md
+  s_337480b8f74581::t_705c01957d4492 61,66,71,74-75,113,228,264,266,289
+Cargo.lock
+  s_337480b8f74581::t_47efc6f9772c4c 3566,3585
+ui/package-lock.json
+  s_337480b8f74581::t_0eb75fbfd03079 3,9
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ad2a4d75b6f03266faea31534251ff267641cbb6",
+  "prompts": {},
+  "sessions": {
+    "s_337480b8f74581": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d6e6795c6ffetYARp6fMd3Kowq",
+        "model": "deepseek-v4.1-flash-free"
+      },
+      "human_author": "dickeryang <dickeryang@foxmail.com>"
+    }
+  }
+}
