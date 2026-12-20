@@ -1,0 +1,21 @@
+deny.toml
+  s_337480b8f74581::t_647fbb61e6b59d 31-44
+Cargo.lock
+  s_337480b8f74581::t_df775b3db7a69a 534,536,1216,1218,2499,2501,3734,3736,3744,3750,3755,3814,3816,4850,4852,4868,4870,5831,5833,6438
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8e1467aa4a7e9e6cdddbd5328cf11a4321ecc34e",
+  "prompts": {},
+  "sessions": {
+    "s_337480b8f74581": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d6e6795c6ffetYARp6fMd3Kowq",
+        "model": "deepseek-v4.1-flash-free"
+      },
+      "human_author": "dickeryang <dickeryang@foxmail.com>"
+    }
+  }
+}
