@@ -1,0 +1,63 @@
+CHANGELOG.md
+  s_337480b8f74581::t_96a14d593184ab 49-50,52-56
+  s_337480b8f74581::t_ffee02ca4cc899 51
+README_EN.md
+  s_337480b8f74581::t_eb0442c21c2bcb 131,134
+docs/ci-integration.md
+  s_337480b8f74581::t_4da082462e1264 293
+  s_337480b8f74581::t_c5b65166363d90 292
+scripts/build-example-plugin.sh
+  s_337480b8f74581::t_29a818ec5f3c6d 23
+scripts/release-notes.sh
+  s_337480b8f74581::t_29a818ec5f3c6d 52
+  s_337480b8f74581::t_7246d79d4d398e 44-46
+scripts/build-vuln-index.sh
+  s_337480b8f74581::t_29a818ec5f3c6d 101,104,146,171
+  s_337480b8f74581::t_869a807502d8e9 220,225,228-308,312-325,327-344
+  s_337480b8f74581::t_19aa8289478fb8 206,407,409-410
+scripts/action-comment.py
+  s_337480b8f74581::t_a89dfdfd8d531f 210-216,225-226
+scripts/test_action_comment.py
+  s_337480b8f74581::t_83eb90f2620ce4 11,14,259-286
+  s_337480b8f74581::t_3b547f856b16a7 287
+crates/rb-app/src/commands.rs
+  s_337480b8f74581::t_64675d7fc98904 980-990,997-1016,2848-2867
+docs/distribution.md
+  s_337480b8f74581::t_abc0fe78f1eb95 254-258
+scripts/test_build_vuln_index.py
+  s_337480b8f74581::t_5f44e3ec4c7cff 1-269
+scripts/build-demo-fixture.sh
+  s_337480b8f74581::t_29a818ec5f3c6d 44,73
+crates/rb-core/src/bin/rb.rs
+  s_337480b8f74581::t_450eb67abcb2fc 1142,1145,1466-1474,1476
+  s_337480b8f74581::t_457aa31321d7fa 1475
+  s_337480b8f74581::t_b0e49164087f89 1477-1478
+.github/workflows/ci.yml
+  s_337480b8f74581::t_6a938f89d2fc31 81-84
+ui/src/views/settings/PluginPanel.vue
+  s_337480b8f74581::t_3a206019e4baec 28,43,63,77,117-122,125,146,154
+docs/roadmap.md
+  s_337480b8f74581::t_fa60d67102e374 99
+  s_337480b8f74581::t_69986861d95762 113
+README.md
+  s_337480b8f74581::t_3694e6413d82fa 129,132
+action.yml
+  s_337480b8f74581::t_ba04ee129a41b6 223,234-237,259-293,301-307
+  s_337480b8f74581::t_29a818ec5f3c6d 98,153,230,243
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ff287f647f53627cef0da990d75a3a729c395fd3",
+  "prompts": {},
+  "sessions": {
+    "s_337480b8f74581": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d6e6795c6ffetYARp6fMd3Kowq",
+        "model": "deepseek-v4.1-flash-free"
+      },
+      "human_author": "dickeryang <dickeryang@foxmail.com>"
+    }
+  }
+}
