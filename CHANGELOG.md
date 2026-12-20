@@ -17,6 +17,27 @@
   - 内核结构调整：`Checker::id` 返回 `&str`（插件 id 运行时载入）、`ScanProgress.checker_id` 改为 `String`、`SliceData` 补 `Serialize/Deserialize`（`snake_case` 键名与文档一致）、新增 `RbError::Plugin`；
   - 文档：[`docs/plugins.md`](docs/plugins.md)（ABI / 元数据 / 输入输出 / 资源与失败语义）；新增 22 个沙箱与 ABI 用例、10 个桌面端插件目录 / 体积 / 路径穿越 / 导入用例、1 个错误映射用例。
 
+### 新增（v0.6.0 开发收口）
+
+- **插件生态收口**：
+  - 最小示例插件 `examples/plugins/todo-scan/`（`#![no_std]`、零宿主导入、手写 JSON 解析，扫描工作区 `TODO` / `FIXME`，最多 6 条 Warning 样本）与 `scripts/build-example-plugin.sh`（检查 `wasm32-unknown-unknown` → 构建 → 复制到 `target/example-plugins/` → `rb plugin` 校验）；CI 质量门禁新增「示例插件构建与 ABI 校验」步骤；ABI v1 冻结；
+  - 桌面端设置页每插件启用 / 停用开关：停用偏好存应用数据目录 `plugin-preferences.json`（原子写，缺失 / 损坏降级为全部启用并告警），停用插件不加载、不校验、不参与扫描、不计入维度覆盖度；移除插件清理偏好，重新导入同名停用插件保持停用；新增 2 个偏好持久化与停用跳过校验用例；
+  - 文档：[`docs/plugins.md`](docs/plugins.md) 补示例插件构建校验与桌面端启停说明。
+- **离线漏洞库随包分发**：
+  - `scripts/build-vuln-index.sh` 支持 `--ecosystems` 裁剪（默认 5 个生态）、`--version` / `--updated` 元数据、`.gz` 后缀或 `--gzip` 压缩（gzip 固定 mtime=0、不写文件名，输出确定性）、首行元数据注释 `# repobalance-vuln-index version=… updated=… ecosystems=…`、行 / 区间确定性排序与空字段剔除；
+  - `rb-core::vuln` 新增 gzip 自动识别解码 `decode_index_bytes` / `load_index_bytes`（解压后 512 MiB 上限、UTF-8 校验、损坏明确报错）与 `parse_index_metadata`，新增 3 个中文用例（gzip 加载、损坏压缩 / 非 UTF-8、元数据解析）；
+  - CLI `--vuln-db` 支持 JSONL 与 `.jsonl.gz`；未指定时自动发现可执行文件旁 / `resources/` / `../share/repobalance/` 的 `vuln-index.jsonl(.gz)`，缺失或损坏仅 stderr 告警并退回结构检查，显式 `--vuln-db` 失败仍退出 1；新增 2 个自动发现与损坏降级用例；
+  - 桌面端：新增 `flate2` 依赖；`load_vuln_index` 优先级为用户导入（应用数据目录 `vuln-index.jsonl`）> 随包内置基线（`resource_dir()` 的 `vuln-index.jsonl.gz`，兼容根与 `resources/` 两种布局），损坏用户文件回退内置；`import_vuln_index` 支持 `.jsonl` / `.jsonl.gz`（先解压校验再原子落盘明文，唯一临时文件）；`vuln_index_info` 返回 `source` / `version` / 条目数 / 更新时间（优先头部日期否则 mtime）/ 体积；设置页展示「内置基线：版本 / 条目数 / 更新时间」与用户覆盖提示；新增 4 个 gzip / 状态 / 回退 / 原子写用例；
+  - `crates/rb-app/tauri.conf.json` 增加 `bundle.resources: ["resources/*"]`，`crates/rb-app/resources/README.md` 说明由发布流水线生成；`.github/workflows/build-desktop.yml` 新增 `vuln-index` job（失败 warning 不阻断发布、Release notes 追加未内置提示），三平台打包前下载索引到 bundle resources，CLI 压缩包同时携带 `vuln-index.jsonl.gz`；
+  - 文档：[`docs/distribution.md`](docs/distribution.md) 新增「离线漏洞库随包分发」（构建参数、随包 / 发现顺序、降级口径、体积预算与验收项），[`docs/ci-integration.md`](docs/ci-integration.md) 同步离线索引用法。
+- **Report as Code 基线（MVP）**：
+  - 报告 JSON 增加 `schemaVersion`（`REPORT_SCHEMA_VERSION = "1"`，旧报告 / 旧持久化缺字段按默认兼容；桌面端 DTO 同步）；
+  - 新增 `rb-core::baseline`：`Baseline` / `BaselineFinding` / `BaselineDiff`，按 finding id 对齐输出新增 / 已消除 / 既有与新增严重度计数；`--save-baseline FILE` 显式原子写基线（自动创建父目录、同目录唯一临时文件 + rename，失败不破坏原文件；约定 `.repobalance/baseline.json`）；`--baseline FILE` 读取校验（文件缺失 / JSON 非法 / 版本不支持退出码 1）；新增 6 个中文用例；
+  - CLI：带 `--baseline` 时 `--ci` / `--json` 仅在新增 Critical 时退出码 2，未带基线保持任一 Critical 口径；人类可读 / CI 输出给出基线摘要与分组；`--json` 顶层增加 `baseline` 对象（`baselineFindingCount` / `currentFindingCount` / `newCount` / `resolvedCount` / `existingCount` / `newCriticalCount` / `newWarningCount` / `newInfoCount` / `new` / `resolved` / `existing`），未带基线为 `null`；新增 1 个 JSON 结构用例与端到端基线用例；
+  - 官方 GitHub Action：新增 `baseline` 输入（自动检查 CLI 是否支持 `--baseline`，旧 CLI 明确报错）、输出 `new-critical-count` / `new-count` / `resolved-count` / `existing-count`；`conclusion` 带基线时按新增 Critical 判定；`scripts/action-comment.py` 评论分组展示新增 / 已消除 / 既有（既有折叠在 `<details>`），沿用稳定标记原位更新、单元格转义与行边界截断；新增 `scripts/test_action_comment.py`（5 个标准库回归用例覆盖分组 / 旧报告兼容 / 缺明细 / 注入转义 / 行边界截断）并接入 CI 质量门禁；
+  - 文档与安全边界：[`docs/ci-integration.md`](docs/ci-integration.md) 新增基线章节与 JSON 示例；README / README_EN / [`docs/roadmap.md`](docs/roadmap.md) / [`SECURITY.md`](SECURITY.md) / [`SECURITY_EN.md`](SECURITY_EN.md) 如实标注 `--save-baseline` 为仓库内第二种可选写入（仅显式触发、原子写，GUI 不写基线）。
+- **CI 接入补齐**：`docs/ci-integration.md` 新增 GitLab CI 模板（预编译 CLI 与源码构建两种）与 pre-commit hook 模板（`rb ignore` + `rb scan --ci --quiet`，自动检测 `.repobalance/baseline.json` 或 `RB_BASELINE`）；承诺 README / README_EN / roadmap 同步标记 v0.6.0 计划项完成、明确不做项保持未做。
+
 ### 修复
 
 - **发布前全面审查修复·第六轮（2026-12-16）**：
@@ -133,7 +154,7 @@
   - 试算返回被忽略文件数 / 占比 / 字节总数（遍历工作区文件元数据的**精确值**，非采样外推）与最多 20 条路径样本，超出时如实标注「仅显示前 20 个」
   - **静态检查**「写了却不会生效」的三类规则：空模式（`/`、`!` 等无有效路径段）、反斜杠分隔、规则重复；**只提示、不阻止保存**（带注释或待定条目的中间态是用户的自由）
   - CLI 新增 `rb ignore <path>`：同口径只读校验，存在可疑规则时退出码 1，可放进 CI / pre-commit
-  - 这是本应用**唯一写入被检查仓库**的操作（只写根目录这一个文件，不触碰 git 对象库与提交历史），README 安全章节与设置页均已如实标注；语法与口径见 [`docs/ignore-rules.md`](docs/ignore-rules.md)
+  - 这是桌面端 GUI **唯一写入被检查仓库**的操作（只写根目录这一个文件，不触碰 git 对象库与提交历史；v0.6.0 起 CLI 另有显式 `--save-baseline` 原子写基线文件，见下文「v0.6.0 开发收口」），README 安全章节与设置页均已如实标注；语法与口径见 [`docs/ignore-rules.md`](docs/ignore-rules.md)
 - **多仓库批量体检**：连接页「批量选择目录」→ 串行队列 → 汇总对比看板（新视图 `BatchView`）
   - 队列逐仓复用单仓扫描管线（`scan-done` / `scan-error` 按代际号收尾，无需新增扫描命令）；**单仓失败只在队列里标红，不中断整批**；取消批量会中止当前仓库并把剩余标记为跳过
   - 看板：整批进度 + 每仓状态 / 总分 / 问题数 / 严重数 / 用时；已完成仓库按总分排序对比，平均分只统计已完成仓库（未覆盖维度不参与），失败原因直接展示在对应行

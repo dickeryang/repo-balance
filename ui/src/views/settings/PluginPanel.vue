@@ -38,6 +38,25 @@ async function importPlugin() {
   }
 }
 
+async function togglePlugin(plugin: PluginInfo, enabled: boolean) {
+  const key = `toggle:${plugin.fileName}`
+  busy.value = key
+  try {
+    await ipc.setPluginEnabled(plugin.fileName, enabled)
+    plugin.enabled = enabled
+    ElMessage.success(
+      (enabled ? t('plugins.enabledMsg') : t('plugins.disabledMsg')).replace(
+        '{name}',
+        plugin.name,
+      ),
+    )
+  } catch (e) {
+    ElMessage.error(`${t('plugins.toggleFailed')}: ${String(e)}`)
+  } finally {
+    busy.value = null
+  }
+}
+
 async function removePlugin(plugin: PluginInfo) {
   try {
     await ElMessageBox.confirm(
@@ -107,6 +126,9 @@ onMounted(refresh)
         <code>{{ plugin.id }}</code>
         <span v-if="plugin.version" class="dim">v{{ plugin.version }}</span>
         <span v-if="plugin.error" class="badge error">{{ t('plugins.error') }}</span>
+        <span class="badge" :class="{ muted: !plugin.enabled }">
+          {{ plugin.enabled ? t('plugins.enabled') : t('plugins.disabled') }}
+        </span>
         <el-button
           class="remove"
           size="small"
@@ -116,6 +138,13 @@ onMounted(refresh)
         >
           {{ t('plugins.remove') }}
         </el-button>
+        <el-switch
+          :model-value="plugin.enabled"
+          :loading="busy === `toggle:${plugin.fileName}`"
+          :title="t('plugins.toggle')"
+          :aria-label="t('plugins.toggle')"
+          @change="(value) => togglePlugin(plugin, Boolean(value))"
+        />
       </div>
       <p v-if="plugin.description" class="dim desc">{{ plugin.description }}</p>
       <p v-else-if="!plugin.error" class="dim desc">{{ t('plugins.noDescription') }}</p>
@@ -126,7 +155,10 @@ onMounted(refresh)
         </span>
       </div>
       <p v-if="plugin.error" class="error-text">{{ plugin.error }}</p>
-      <p v-if="plugin.error" class="dim desc">{{ t('plugins.unavailable') }}</p>
+      <p v-if="plugin.error && plugin.enabled" class="dim desc">
+        {{ t('plugins.unavailable') }}
+      </p>
+      <p v-if="!plugin.enabled" class="dim desc">{{ t('plugins.disabledHint') }}</p>
       <p class="dim meta">
         {{ t('plugins.file') }}: {{ plugin.fileName }} · {{ fmtBytes(plugin.bytes) }}
       </p>

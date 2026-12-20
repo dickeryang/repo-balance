@@ -48,6 +48,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
 
       - name: Rust 缓存
         uses: Swatinem/rust-cache@v2
@@ -73,6 +74,12 @@ jobs:
 
       - name: 单元测试
         run: cargo test --workspace
+
+      - name: 示例插件构建与 ABI 校验
+        run: bash scripts/build-example-plugin.sh
+
+      - name: Action 评论脚本回归
+        run: python3 scripts/test_action_comment.py
 
       - name: 前端 lint（ESLint）
         run: npm run lint

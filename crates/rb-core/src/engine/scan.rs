@@ -324,6 +324,7 @@ pub fn scan_with_progress(
     let scores = compute_scores(&findings, &covered);
 
     let report = ScanReport {
+        schema_version: crate::model::report::REPORT_SCHEMA_VERSION.to_owned(),
         repo_path: path.display().to_string(),
         findings,
         scores,

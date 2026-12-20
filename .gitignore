@@ -1,6 +1,8 @@
 # 仓衡 workspace
 /target/
 demo-repo/
+# 发布流水线生成的随包漏洞库索引（不入库，见 crates/rb-app/resources/README.md）
+crates/rb-app/resources/vuln-index.jsonl.gz
 
 # Rust / Cargo
 /target/

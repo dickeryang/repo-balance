@@ -49,15 +49,21 @@ These constraints are intentional and are not vulnerabilities in themselves. If 
 - **Minimal permissions**: `core:default` + `dialog:allow-open` + `core:event:default` + `updater:default` + `process:default` — **no** `fs` / `shell`
 - **Single source of paths**: only the system directory picker; no free-text path input
 - **Masked evidence** (built-in checkers): secret values are masked while the evidence is built inside `rb-core`; neither IPC nor exports restore them. WASM plugin findings must mask their own evidence per [`docs/plugins.md`](docs/plugins.md) (the host does not re-mask plugin output)
-- **Read-only scanning**: repository scripts are never executed and scanned repositories are never modified; the one exception is `.repobalance-ignore` saved from the settings page (ignore rules must travel with the repository) — the git object database and commit history are never touched
+- **Read-only scanning with two optional writes**: repository scripts are never executed, scanned repositories are never modified, and the git object database and commit history are never touched. Inside a scanned repository there are exactly two **explicit opt-in writes**:
+  1. `.repobalance-ignore`, saved from the settings page (ignore rules must travel with the repository);
+  2. a baseline file written atomically when the CLI is explicitly passed `--save-baseline FILE` (conventionally `.repobalance/baseline.json`, used for Report as Code baseline diffs; unique temp file in the same directory + rename, a failure leaves the old file intact). Baseline writes are triggered **only** by that explicit flag — the desktop GUI never writes a baseline.
 - **WASM plugin sandbox**: checkers explicitly imported by the user run in the wasmi interpreter with **all host imports forbidden** (no filesystem / network / environment entry points) and are bounded by fuel, memory, output and finding-count limits; a load failure blocks the scan with an explicit error, while a runtime failure only yields an Info finding for that plugin and never aborts the scan
+- **Bounded offline-index decoding**: bundled or user-imported advisory indexes (JSONL / gzip) are capped at 512 MiB after decompression; oversized / invalid UTF-8 / corrupt streams are rejected, preventing decompression bombs from exhausting memory. Imports are validated before writing and atomically written to the app data directory
 
 ## Network behaviour
 
 RepoBalance has exactly two network paths, both explicitly initiated by the user:
 
-- **Local scanning is fully offline**: local scanning, scoring, history, export and
-  advisory-index import never create an HTTP client and never open an outbound connection.
+- **Local scanning is fully offline**: local scanning, scoring, history, export,
+  advisory-index import and reading the bundled advisory baseline never create an HTTP
+  client and never open an outbound connection. The advisory index is fetched only at
+  release-pipeline build time (`scripts/build-vuln-index.sh`); the app offers no online
+  index updates.
 - **Remote repository checkup** (optional, user-supplied URL): only when a remote URL is
   entered, `git2` (with https enabled) performs a shallow clone of that URL; no credentials
   are read or stored and the credentials callback explicitly rejects interactive prompts;

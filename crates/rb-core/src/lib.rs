@@ -9,6 +9,7 @@
 //!    以便 Tauri IPC 传输与导出 JSON；
 //! 4. 错误统一由 thiserror 定义的 [`RbError`] 表达；非测试代码
 //!    禁止 `unwrap()` / `expect()`。
+pub mod baseline;
 pub mod checker;
 pub mod engine;
 pub mod error;

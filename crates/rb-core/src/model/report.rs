@@ -95,9 +95,23 @@ pub struct CheckerTiming {
     pub duration_ms: u64,
 }
 
+/// 报告 JSON 结构版本（Report as Code 基线对齐与机器消费使用）。
+///
+/// 字段语义发生破坏性变化时递增；新增可选字段不改变版本号，
+/// 旧报告缺字段由 `serde(default)` 兼容。
+pub const REPORT_SCHEMA_VERSION: &str = "1";
+
+/// 旧报告 / 旧基线缺 `schemaVersion` 时的兼容缺省值。
+pub fn default_report_schema_version() -> String {
+    REPORT_SCHEMA_VERSION.to_owned()
+}
+
 /// 一次扫描的完整报告。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanReport {
+    /// 报告 JSON 结构版本（见 [`REPORT_SCHEMA_VERSION`]）。
+    #[serde(default = "default_report_schema_version")]
+    pub schema_version: String,
     /// 被扫描仓库路径。
     pub repo_path: String,
     /// 全部 findings。

@@ -1,8 +1,11 @@
 name: 打包桌面应用
 
-# 发布流程三段：
+# 发布流程：
+#   0. vuln-index：发布构建阶段从 OSV 生成离线漏洞库基线索引（gzip），随安装包
+#      内置并随 CLI 产物分发；失败不阻断发布（降级 warning + Release notes 提示）；
 #   1. build：三平台打包，产物上传 Release；配置了签名密钥时额外生成更新签名与
 #      latest.json（tauri-plugin-updater 的更新源），并把 Windows 便携版打成 zip；
+#      三平台 CLI tar.gz 内同时携带 rb 与 vuln-index.jsonl.gz；
 #   2. manifests：从 Release 资产计算 SHA-256，生成 Homebrew Cask / Scoop / WinGet
 #      清单并作为附件回传（推送 tap / bucket / winget-pkgs 需各自凭证，见
 #      docs/distribution.md，由维护者提 PR）；
@@ -17,7 +20,43 @@ permissions:
   contents: write
 
 jobs:
+  # 离线漏洞库索引只在发布流水线构建阶段联网生成；应用运行时零网络。
+  # 生成失败降级为 warning（不阻断发布），应用会在运行时退回结构检查。
+  vuln-index:
+    name: 生成离线漏洞库基线索引
+    runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.build.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 生成漏洞库索引（gzip，确定性输出）
+        id: build
+        shell: bash
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          version="${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}"
+          updated="$(date -u +%Y-%m-%d)"
+          if bash scripts/build-vuln-index.sh vuln-index.jsonl.gz \
+              --version "$version" --updated "$updated"; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            ls -lh vuln-index.jsonl.gz
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::离线漏洞库索引生成失败，本次构建不随包内置；运行时依赖维度退回结构检查"
+          fi
+
+      - name: 上传索引产物
+        if: steps.build.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: vuln-index
+          path: vuln-index.jsonl.gz
+          retention-days: 7
+
   build:
+    needs: vuln-index
     permissions:
       contents: write
     strategy:
@@ -67,10 +106,21 @@ jobs:
         run: npm install
         working-directory: ui
 
+      # 发布阶段生成的索引作为 Tauri bundle resource 与 CLI 产物的一部分；
+      # 生成失败时跳过（resources/README.md 保证 bundle resources 非空）。
+      - name: 下载离线漏洞库基线索引
+        if: needs.vuln-index.outputs.ready == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: vuln-index
+          path: crates/rb-app/resources
+
       # Release 正文取自 CHANGELOG，缺小节时回退到通用文案（不让发布卡在文案上，
       # 但也不发一份空的更新说明）。
       - name: 读取发布说明
         id: notes
+        env:
+          VULN_READY: ${{ needs.vuln-index.outputs.ready }}
         shell: bash
         run: |
           if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
@@ -78,6 +128,10 @@ jobs:
             exit 0
           fi
           if bash scripts/release-notes.sh "$GITHUB_REF_NAME" release-notes.md; then
+            if [[ "$VULN_READY" != "true" ]]; then
+              printf '\n\n> ⚠ 本次发布未包含内置离线漏洞库索引：依赖维度仅做结构检查，可在设置页导入索引或运行 scripts/build-vuln-index.sh 自建。\n' >> release-notes.md
+              echo "::warning::本次发布未包含内置离线漏洞库索引（Release notes 已提示）"
+            fi
             {
               echo "body<<__RB_NOTES__"
               cat release-notes.md
@@ -170,23 +224,38 @@ jobs:
             *) echo "::error::未知 RUNNER_OS: $RUNNER_OS"; exit 1 ;;
           esac
 
-      - name: 打包 CLI 产物
+      - name: 打包 CLI 产物（随附漏洞库索引）
         if: github.ref_type == 'tag'
         shell: bash
         run: |
           set -euo pipefail
+          stage="target/cli-stage"
+          rm -rf "$stage"
+          mkdir -p "$stage"
           case "$RUNNER_OS" in
             macOS)
               test -f target/universal-apple-darwin/release/rb
-              tar -czf repo-balance-cli-darwin-universal.tar.gz -C target/universal-apple-darwin/release rb ;;
+              cp target/universal-apple-darwin/release/rb "$stage/rb"
+              bin="rb"; archive="repo-balance-cli-darwin-universal.tar.gz" ;;
             Linux)
               test -f target/release/rb
-              tar -czf repo-balance-cli-linux-x64.tar.gz -C target/release rb ;;
+              cp target/release/rb "$stage/rb"
+              bin="rb"; archive="repo-balance-cli-linux-x64.tar.gz" ;;
             Windows)
               test -f target/release/rb.exe
-              tar -czf repo-balance-cli-windows-x64.tar.gz -C target/release rb.exe ;;
+              cp target/release/rb.exe "$stage/rb.exe"
+              bin="rb.exe"; archive="repo-balance-cli-windows-x64.tar.gz" ;;
             *) echo "::error::未知 RUNNER_OS: $RUNNER_OS"; exit 1 ;;
           esac
+          files=("$bin")
+          index="crates/rb-app/resources/vuln-index.jsonl.gz"
+          if [[ -f "$index" ]]; then
+            cp "$index" "$stage/vuln-index.jsonl.gz"
+            files+=("vuln-index.jsonl.gz")
+          else
+            echo "::warning::未找到离线漏洞库索引，CLI 产物仅包含 rb（运行时退回结构检查）"
+          fi
+          tar -czf "$archive" -C "$stage" "${files[@]}"
 
       - name: 上传 CLI 产物到 Release
         if: github.ref_type == 'tag'

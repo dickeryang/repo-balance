@@ -13,7 +13,7 @@
 | 能力 | 状态 | 说明 |
 |---|---|---|
 | Checker 插件契约 | ✅ | trait + 注册表 + plan/merge 两阶段编排，`rb-core` 零 tauri 依赖 |
-| WASM 检查器插件 | ✅ | wasmi 沙箱（零宿主导入、燃料 / 内存 / 输出上限）；ABI v1（`rb_alloc` / `rb_meta` / `rb_check`，JSON 进出），元数据 / 切片计划 / 输出维度校验；CLI `--plugin` + `rb plugin`，桌面端导入 / 列表 / 移除；见 [`plugins.md`](plugins.md) |
+| WASM 检查器插件 | ✅ | wasmi 沙箱（零宿主导入、燃料 / 内存 / 输出上限）；ABI v1（`rb_alloc` / `rb_meta` / `rb_check`，JSON 进出），元数据 / 切片计划 / 输出维度校验；CLI `--plugin` + `rb plugin`，桌面端导入 / 列表 / 移除与每插件启用 / 停用（停用不加载、不校验、不占维度覆盖度）；最小示例插件 `examples/plugins/todo-scan/` 与构建 / ABI 校验回归；见 [`plugins.md`](plugins.md) |
 | 六个内置检查器 | ✅ | 大文件 / 敏感信息 / 僵尸分支 / 提交习惯 / 依赖健康 / 合并冲突残留，五维均有真实结论 |
 | 敏感信息检查器 | ✅ | 私钥头、AWS Access Key、GitHub/GitLab token、`.env` 赋值、高熵密钥（正则 + 香农熵双通道），evidence 构造时掩码 + 停用词白名单 |
 | 僵尸分支检查器 | ✅ | 已合并未删除、超 N 天未活跃（默认 90 天可配）、无远端追踪；`BranchGraph` 切片 |
@@ -34,9 +34,9 @@
 | 多仓库批量体检 | ✅ | 多选目录 → 串行队列 → 汇总对比看板（`BatchView`，视图 5）：整批进度、每仓状态 / 总分 / 问题数 / 严重数 / 用时、按总分排序对比；单仓失败不中断整批，取消可中止并标记剩余；完成仓库写入扫描历史，可跳转报告页 |
 | 健康度趋势分析 | ✅ | 历史页按仓库绘制「总分 + 五维」折线与时间轴（`TrendChart`）：N/A 维度断线不插值、图例可隐藏曲线、tooltip 标注单点时间与取值；数据源为本地扫描历史（全局最多 20 条，页面如实标注） |
 | 国际化 | ✅ | 中英切换（自写字典） |
-| CLI | ✅ | `rb scan <path> [--ci\|--json\|--quiet] [--max-commits N] [--since-days N] [--vuln-db FILE] [--rules FILE] [--plugin FILE]…`；另有 `rb ignore` / `rb plugin` 只读校验子命令 |
-| 依赖漏洞检测 | ✅ | 离线 OSV 索引（JSONL）+ 8 类依赖文件解析 + 自写跨生态版本比较；未接入索引时退回结构检查 |
-| CI | ✅ | 质量门禁（fmt / clippy -D warnings / test / 前端 lint+build）+ 自体检 + Release 跨平台打包（含 Linux） |
+| CLI | ✅ | `rb scan <path> [--ci\|--json\|--quiet] [--max-commits N] [--since-days N] [--vuln-db FILE] [--rules FILE] [--plugin FILE]… [--baseline FILE] [--save-baseline FILE]`；另有 `rb ignore` / `rb plugin` 只读校验子命令；Report as Code 基线对比与显式原子写基线 |
+| 依赖漏洞检测 | ✅ | 离线 OSV 索引（JSONL / `.jsonl.gz`，头部版本 / 更新时间 / 生态元数据）+ 8 类依赖文件解析 + 自写跨生态版本比较；桌面端随安装包内置只读基线、CLI 产物随附索引并自动发现，用户导入 / `--vuln-db` 显式优先；缺失 / 损坏告警退回结构检查 |
+| CI | ✅ | 质量门禁（fmt / clippy -D warnings / test / 示例插件构建与 ABI 校验 / Action 评论脚本回归 / 前端 lint+单测+build）+ 自体检 + Release 跨平台打包（含 Linux、离线索引与三平台 CLI 产物）+ GitHub Action / GitLab CI / pre-commit 模板 |
 | 供应链治理 | ✅ | `deny.toml`（许可证白名单 / 漏洞 / 来源，cargo-deny）、Dependabot 周更、`.github/CODEOWNERS` |
 | 覆盖率 | ✅ | rb-core 覆盖率摘要纳入 CI（cargo-llvm-cov） |
 | MSRV | ✅ | 声明 `rust-version = 1.88`（依赖树实测下界），CI 与实际一致 |
@@ -46,18 +46,18 @@
 | 安装体验说明 | ✅ | README 载明发布包未签名及 macOS/Windows 放行方式（含命令），并指向源码自构建 |
 | 演示可复现 | ✅ | `scripts/build-demo-fixture.sh` 在全新克隆上自动初始化演示仓库（幂等，四类合成数据） |
 | AtomGit 露出 | ✅ | README 顶部 G-Star+Star+Fork+Download 徽章、托管与同步章节、AtomGit logo |
-| 离线漏洞库管理 | ✅ | 设置页可导入 JSONL 索引并查看状态（条目数 / 更新时间 / 体积）；先验后写（解析失败或空库拒绝落盘），保持纯离线不做联网更新 |
-| 设置页独立化 | ✅ | 检查器开关 / 阈值 / 历史范围 / 自定义规则 / 忽略规则编辑器拆出为独立设置页（视图 6，顶栏「设置」），连接页只留选仓库与规模预估；配置全局生效、存本机（唯一写入被检查仓库的是用户保存的 `.repobalance-ignore`） |
+| 离线漏洞库管理与随包分发 | ✅ | 发布流水线 `vuln-index` job 生成裁剪 / 确定性 / gzip 基线索引随安装包与 CLI 产物分发（失败仅告警不阻断发布）；设置页显示「内置基线：版本 / 条目数 / 更新时间」，用户可导入 JSONL / `.jsonl.gz` 覆盖（先验后写、原子写，损坏回退内置基线）；运行时保持零网络 |
+| 设置页独立化 | ✅ | 检查器开关 / 阈值 / 历史范围 / 自定义规则 / 忽略规则编辑器拆出为独立设置页（视图 6，顶栏「设置」），连接页只留选仓库与规模预估；配置全局生效、存本机（GUI 写入被检查仓库的仅有用户保存的 `.repobalance-ignore`；CLI 另有显式 `--save-baseline` 写入基线文件） |
 | 前端单元测试 | ✅ | Vitest（node 环境 + 内存 `localStorage`，零 DOM 依赖）：覆盖配置持久化 / 历史合并与迁移 / 评分口径 / 趋势聚合 / 批量调度状态机 / 取消与重置竞态 / 忽略规则编辑器纯函数 / 更新流程状态机（58 用例），已接入 CI 质量门禁 |
 | 应用内更新 | ✅ | `tauri-plugin-updater` + minisign 验签：设置页手动检查、展示说明与下载进度、安装后重启；**默认不联网**（无后台轮询），可选「启动时自动检查」；发布流水线按签名私钥产出 `.sig` 与 `latest.json`，密钥缺失时降级为「仅手动下载」并给出 warning |
 | 分发清单与发布说明 | ✅ | `scripts/gen-packaging-manifests.sh` 按真实资产 SHA-256 生成 Homebrew Cask / Scoop / WinGet 清单并附到 Release（推送 tap / bucket / winget-pkgs 仍由维护者提 PR，见 [`distribution.md`](distribution.md)）；`scripts/release-notes.sh` 从 CHANGELOG 提取 Release 正文，缺小节时回退通用文案；Windows 额外产出便携 zip 供 Scoop 使用 |
-| 官方 GitHub Action | ✅ | `uses: dickeryang/repo-balance@v0` 一行接入：Release 内预编译 CLI 本地体检（composite，非 docker），Critical 失败 + 可选 PR 原位评论 + `total-score` 等输出；三平台 CLI 产物随 Release 分发 |
+| 官方 GitHub Action | ✅ | `uses: dickeryang/repo-balance@v0` 一行接入：Release 内预编译 CLI 本地体检（composite，非 docker），Critical 失败 + 可选 PR 原位评论 + `total-score` 等输出；`baseline` 输入只拦新增 Critical 并输出 `new-critical-count` / `new-count` / `resolved-count` / `existing-count`，PR 评论分组展示新增 / 已消除；三平台 CLI 产物同目录随附 `vuln-index.jsonl.gz` |
 | 版本号一键同步 | ✅ | `scripts/bump-version.sh` 同步 `Cargo.toml` / `Cargo.lock` / `tauri.conf.json` / `ui/package.json` + `package-lock.json` / `CITATION.cff`（lock 只动根版本两处），`docs/distribution.md` 附发布检查单 |
 | 双端同步 | ✅ | 同一提交推送 AtomGit + GitHub（G-Star 要求同步不超过 1 个月） |
 
 ### 关键缺口
 
-1. 漏洞库索引仍需手工生成：脚本已备且设置页已有 **GUI 导入入口**，但未随安装包分发，也不做联网自动更新（体检链路保持零网络）。（v0.6.0 计划关闭：随安装包内置离线基线索引，见下节。）
+1. ✅ **已关闭（v0.6.0 开发完成）**：离线漏洞库索引随安装包与三平台 CLI 产物分发（发布流水线构建阶段生成，运行时零网络）；设置页显示内置基线版本 / 条目数 / 更新时间并保留用户导入覆盖入口。
 2. 包管理器清单只到「生成 + 附到 Release」：推送到 brew tap / Scoop bucket / winget-pkgs 需要各自仓库与凭证，由维护者按 [`distribution.md`](distribution.md) 提 PR。macOS 公证 / Windows 代码签名证书用户明确暂不考虑（2026-12-12），不列为当前缺口。
 
 ---
@@ -70,29 +70,27 @@
 ### 已完成、随 v0.6.0 发布
 
 - [x] **WASM 检查器插件（沙箱 ABI v1）**（2026-12-15 落地，见长期规划与 [`plugins.md`](plugins.md)）：wasmi 零宿主导入沙箱、CLI `--plugin` / `rb plugin`、桌面端导入 / 列表 / 移除。
-  - v0.6.0 只做**稳定性收口**，不改 ABI v1：补最小示例插件（Rust）及构建 / 校验脚本，示例插件用 `rb plugin` 的校验进 CI 回归。
+  - v0.6.0 稳定性收口已完成：ABI v1 冻结不改；补最小示例插件 `examples/plugins/todo-scan/` 及 `scripts/build-example-plugin.sh` 构建 / 校验脚本，示例插件用 `rb plugin` 的校验进 CI 回归。
 - [x] **v0.5.0 发布后补齐（2026-12-16 已合入 master，随 v0.6.0 发布）**：`cancel_scan` 代际 CAS、未扫描内容披露 `contentSkipped`、PDF 雷达图标签溢出修复、桌面发布流水线补建 CLI 二进制（v0.5.0 tag 缺少 `rb` 构建步骤，CLI 资产自下一版 Release 起才齐备）、`action.yml` 的 `args` 改用 `shlex` 解析、文档一致性修正；逐条见 CHANGELOG「未发布」。v0.5.0 tag 与已发布资产不可变，以上问题只能以 v0.6.0 发布补齐。
-- [ ] **插件启停开关（桌面端）**：设置页每个插件可启用 / 停用（本机偏好，不删插件文件）；停用插件不参与扫描、不计入维度覆盖度；CLI 行为不变（显式 `--plugin` 才加载）。
+- [x] **插件启停开关（桌面端）**：设置页每个插件可启用 / 停用（本机偏好 `plugin-preferences.json`，不删插件文件）；停用插件不加载、不校验、不参与扫描、不计入维度覆盖度；移除插件清理偏好；CLI 行为不变（显式 `--plugin` 才加载）。
 
-### 交付项（按优先级）
+### 交付项（按优先级，均已完成）
 
-1. **离线漏洞库随包分发**（关闭关键缺口 #1）
-   - `scripts/build-vuln-index.sh` 支持裁剪到受支持生态、确定性输出与压缩（如 `.jsonl.gz`）；发版流水线据此生成基线索引。
-   - 桌面端把基线索引随安装包分发，设置页显示「内置基线：版本 / 条目数 / 更新时间」；用户仍可导入新版 JSONL / gz 索引覆盖（先验后写、原子写口径不变）。
-   - 三平台 CLI 产物随附同版本索引，默认自动发现可执行文件旁 / 约定资源位置的索引；`--vuln-db FILE` 显式指定时优先。缺失或损坏时退回结构检查并告警，不阻断扫描。
-   - **运行时仍零网络**：索引只在发布流水线构建阶段联网生成，应用内不提供联网更新。
-   - 验收：全新离线环境安装后，直接扫描含已知漏洞依赖的测试仓库能产出漏洞结论；无索引 / 损坏索引 / 空库时行为与既有防护一致。
-
-2. **Report as Code 基线（MVP）**
-   - 报告 JSON 增加 `schemaVersion`；新增 `rb scan <path> --save-baseline FILE`（显式原子写基线，约定路径 `.repobalance/baseline.json`）与 `--baseline FILE`（按 finding id 对齐，输出新增 / 已消除 / 既有）。
-   - 使用 `--baseline` 时 `--ci` 仅在**新增 Critical** 时退出码 2（未带基线保持既有「任一 Critical 失败」口径，不破坏兼容）；`--json` 增加基线对比字段。
-   - 官方 GitHub Action 增加 `baseline` 输入与对应输出（如 `new-critical-count`），PR 评论展示新增 / 已消除分组；稳定标记原位更新、转义与截断规则沿用。
-   - 云端分享 / 加密链接本期不做，保持纯本地。
-   - 验收：新增 / 已消除 / 既有三类 diff 与退出码有单测；基线写入失败不破坏原文件；旧报告缺字段按兼容处理；README 安全边界与 [`ci-integration.md`](ci-integration.md) 同步（显式写基线是仓库内第二种可选写入，需如实标注）。
-
-3. **CI 接入补齐**（中期遗留的「未做」项）
-   - GitLab CI 模板（复用 Release 预编译 CLI 或源码构建两种示例）与 pre-commit hook 模板（`rb ignore` + `rb scan --ci`，可配基线）。
-   - 验收：[`ci-integration.md`](ci-integration.md) 给出可直接复制的 GitLab 与 pre-commit 示例，与 GitHub Action 行为口径一致。
+- [x] **1. 离线漏洞库随包分发**（关闭关键缺口 #1）
+  - `scripts/build-vuln-index.sh` 支持 `--ecosystems` 裁剪到受支持生态、确定性排序与 gzip（`.jsonl.gz` / `--gzip`，固定 mtime=0）、首行元数据注释（`version` / `updated` / `ecosystems`）；发版流水线 `vuln-index` job 据此生成基线索引；
+  - 桌面端把基线索引作为 Tauri bundle resource 随安装包分发，设置页显示「内置基线：版本 / 条目数 / 更新时间」；用户仍可导入新版 JSONL / `.jsonl.gz` 索引覆盖（先验后写、原子写、损坏回退内置基线）；
+  - 三平台 CLI 产物随附同版本 `vuln-index.jsonl.gz`，默认自动发现可执行文件旁 / `resources/` / `../share/repobalance/` 的索引；`--vuln-db FILE` 显式指定时优先；缺失或损坏告警并退回结构检查，不阻断扫描；
+  - **运行时仍零网络**：索引只在发布流水线构建阶段联网生成，应用内不提供联网更新；生成失败仅告警不阻断发布，Release notes 自动提示；
+  - 验收：全新离线环境安装后，直接扫描含已知漏洞依赖的测试仓库能产出漏洞结论；无索引 / 损坏索引 / 空库时行为与既有防护一致（单元测试覆盖 gzip 加载、自动发现、损坏降级、用户导入覆盖与原子写）。
+- [x] **2. Report as Code 基线（MVP）**
+  - 报告 JSON 增加 `schemaVersion`；新增 `rb scan <path> --save-baseline FILE`（显式原子写基线，约定路径 `.repobalance/baseline.json`）与 `--baseline FILE`（按 finding id 对齐，输出新增 / 已消除 / 既有）；
+  - 使用 `--baseline` 时 `--ci` / `--json` 仅在**新增 Critical** 时退出码 2（未带基线保持既有「任一 Critical 失败」口径，不破坏兼容）；`--json` 增加 `baseline` 对比字段；
+  - 官方 GitHub Action 增加 `baseline` 输入与 `new-critical-count` / `new-count` / `resolved-count` / `existing-count` 输出，PR 评论分组展示新增 / 已消除；稳定标记原位更新、转义与截断规则沿用；
+  - 云端分享 / 加密链接本期不做，保持纯本地；
+  - 验收：新增 / 已消除 / 既有三类 diff 与退出码有单测；基线写入失败不破坏原文件；旧报告缺字段按兼容处理；README 安全边界与 [`ci-integration.md`](ci-integration.md) 同步（显式写基线是仓库内第二种可选写入，已如实标注）。
+- [x] **3. CI 接入补齐**（中期遗留的「未做」项）
+  - GitLab CI 模板（复用 Release 预编译 CLI 或源码构建两种示例）与 pre-commit hook 模板（`rb ignore` + `rb scan --ci`，可配基线）已写入 [`ci-integration.md`](ci-integration.md)；
+  - 验收：[`ci-integration.md`](ci-integration.md) 给出可直接复制的 GitLab 与 pre-commit 示例，与 GitHub Action 行为口径一致。
 
 ### 明确不做（本期范围外）
 
@@ -103,9 +101,9 @@
 
 ### 验收与发布门槛
 
-- [ ] `cargo fmt --all -- --check`、`cargo clippy --all-targets --workspace`（零 warning）、`cargo test --workspace`、前端 lint + Vitest + build 全绿，CI 自身体检零 Critical；
-- [ ] 新增用例：示例插件校验与启停、漏洞索引随包 / 缺省 / 损坏回退 / 导入覆盖、基线 diff 三类结果与退出码、Action 评论新增 / 已消除分组与注入转义；
-- [ ] 文档同步：README / README_EN / roadmap / CHANGELOG / SECURITY / `plugins.md` / `ci-integration.md` / `distribution.md`（新增索引资产验收项）；
+- [x] `cargo fmt --all -- --check`、`cargo clippy --all-targets --workspace`（零 warning）、`cargo test --workspace`、前端 lint + Vitest + build 全绿，CI 自身体检零 Critical；
+- [x] 新增用例：示例插件校验与启停、漏洞索引随包 / 缺省 / 损坏回退 / 导入覆盖、基线 diff 三类结果与退出码、Action 评论新增 / 已消除分组与注入转义；
+- [x] 文档同步：README / README_EN / roadmap / CHANGELOG / SECURITY / `plugins.md` / `ci-integration.md` / `distribution.md`（新增索引资产验收项）；
 - [ ] 发布前至少一轮全量一致性审查（沿用 v0.5 的多轮审查口径），`scripts/release-notes.sh` 可从 CHANGELOG 0.6.0 小节提取正文。
 
 ### 风险与应对
@@ -213,14 +211,14 @@
 - [x] **设置页独立化** ✅ 已于 2026-10-20 落地
   - 检查器开关 / 阈值 / 历史范围 / 自定义规则 / 忽略规则编辑器从「连接页」拆出为独立设置页（视图 6，顶栏「设置」入口）；
   - 连接页只保留「选仓库（本地 / 远程 / 批量）→ 规模预估 → 开始体检」，并在底部给出设置页跳转；
-  - 配置全局生效、存本机；唯一例外是忽略规则编辑器按用户显式操作写入仓库根目录的 `.repobalance-ignore`（见下条）。
+  - 配置全局生效、存本机；GUI 唯一的仓库写入例外是忽略规则编辑器按用户显式操作写入仓库根目录的 `.repobalance-ignore`（见下条；CLI 另有显式 `--save-baseline` 写基线）。
 - [x] **忽略规则编辑器** ✅ 已于 2026-10-23 落地
   - 设置页选定仓库后直接读写根目录 `.repobalance-ignore`：文件不存在时以空内容开始、保存即创建，写入为原子写（临时文件 + rename）；
   - 「试算」**不落盘**求值，口径与扫描同源（`parse_with_defaults` 与 `load_from` 同一实现，有测试锁定一致性）：内置默认 + 用户规则、最后匹配胜出；
   - 试算返回被忽略文件数 / 占比 / 字节总数（精确值，非采样外推）与最多 20 条路径样本，超出时如实标注「仅显示前 20 个」；
   - 静态检查「写了却不会生效」的三类规则：空模式（`/`、`!`）、反斜杠分隔、规则重复；**只提示不阻止保存**（注释与中间态是用户的自由）；
   - CLI `rb ignore <path>` 同口径只读校验，存在可疑规则时退出码 1，可放进 CI / pre-commit；
-  - 语法与口径见 [`ignore-rules.md`](ignore-rules.md)；这是本应用唯一写入被检查仓库的操作，README 安全章节已如实标注。
+  - 语法与口径见 [`ignore-rules.md`](ignore-rules.md)；这是 GUI 唯一写入被检查仓库的操作（v0.6.0 起 CLI 另有显式 `--save-baseline` 原子写基线文件，README / SECURITY 已如实标注两处可选写入）。
 - [x] **分发渠道扩展** ✅ 已于 2026-10-30 落地
   - 应用内更新（`tauri-plugin-updater`）：设置页手动检查 → 展示版本说明与下载进度 → 安装后重启；
     minisign 验签（公钥内置），发布流水线按私钥产出 `.sig` 与 `latest.json`；
@@ -256,8 +254,9 @@
   - composite action（`action.yml`）：下载 Release 内预编译 CLI → 本地体检 → Critical 使任务失败 → 可选 PR 原位评论（稳定标记，重复运行只编辑同一条）；
   - **刻意未用 docker action**（与原规划不同，理由如实记录）：复用 Release 的 CLI 产物免去每次运行的容器内 Rust 编译（分钟级 → 秒级），也不需要维护镜像仓库；打包流水线新增三平台 CLI 产物（darwin-universal / linux-x64 / windows-x64，Linux 要求 glibc ≥ 2.35）；
   - 单次扫描两用：`--json` 模式同样以退出码 2 反映 Critical，报告与门禁不扫两遍；输出 `total-score` / `critical-count` / `conclusion` 供自定义门禁；
+  - v0.6.0 扩展：`baseline` 输入只拦新增 Critical，新增 `new-critical-count` 等输出，PR 评论分组展示新增 / 已消除；
   - fork PR 的默认 token 只读，评论 403 降级为警告，不让体检结论变红；
-  - 配套 GitLab CI 模板与 pre-commit hook **未做**（`docs/ci-integration.md` 的通用 Shell 示例可替代，待真实需求出现再补）。
+  - 配套 GitLab CI 模板与 pre-commit hook 已于 v0.6.0 补齐（见 [`ci-integration.md`](ci-integration.md)）。
 - [x] **PDF 导出** ✅ 已于 2026-10-31 落地
   - typst 0.13（Apache-2.0，MSRV 1.80）排版 A4 报告：信息表、五维评分表、原生 polygon 雷达图与全部结论（evidence 保持掩码）；
   - 中文字体取系统 CJK 字体（macOS 苹方 / Windows 微软雅黑等 / Linux Noto CJK·文泉驿），不随安装包分发、导出全程离线；全缺失时报错并给出各平台安装指引；
@@ -280,8 +279,8 @@
   - 插件作者文档见 [`plugins.md`](plugins.md)；22 个沙箱 / ABI 用例 + 10 个桌面端插件
     目录 / 体积 / 路径穿越 / 导入用例。
 - [ ] **团队报告协作（Report as Code）**
-  - 报告存入团队 Git 仓库，整改项经 PR 评审闭环（v0.6.0 先落地仓库内基线对比与 CI 门禁 MVP，见「下一版本规划」）；
-  - 可选加密分享链接作为云增值，默认保持纯本地。
+  - 报告存入团队 Git 仓库，整改项经 PR 评审闭环（v0.6.0 已落地仓库内基线对比、显式 `--save-baseline` 与 CI 门禁 MVP；PR 评审闭环尚未做）；
+  - 可选加密分享链接作为云增值，默认保持纯本地（本期明确不做）。
 - [ ] **rb-core 跨语言嵌入**
   - 暴露 C ABI / wasm 包，供 IDE 插件、DevOps 平台嵌入检查引擎——从应用变为库。
 - [ ] **仓库基准分**

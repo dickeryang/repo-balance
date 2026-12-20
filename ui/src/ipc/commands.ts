@@ -91,6 +91,11 @@ export async function removePlugin(fileName: string): Promise<void> {
   return invoke<void>('remove_plugin', { fileName })
 }
 
+/** 启用 / 停用单个插件（本机偏好，不删除插件文件）。 */
+export async function setPluginEnabled(fileName: string, enabled: boolean): Promise<void> {
+  return invoke<void>('set_plugin_enabled', { fileName, enabled })
+}
+
 /** 导入自定义规则：弹文件对话框，返回已校验的规则列表（取消时为 null）。 */
 export async function importCustomRules(): Promise<CustomRule[] | null> {
   return invoke<CustomRule[] | null>('import_custom_rules')

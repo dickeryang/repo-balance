@@ -1,15 +1,17 @@
 //! CLI 入口：
-//! `rb scan <path> [--ci|--json|--quiet] [--max-commits N] [--since-days N] [--vuln-db FILE] [--rules FILE] [--plugin FILE]…`
+//! `rb scan <path> [--ci|--json|--quiet] [--max-commits N] [--since-days N] [--vuln-db FILE] [--rules FILE] [--plugin FILE]… [--baseline FILE] [--save-baseline FILE]`
 //! `rb plugin <file>` 校验 WASM 检查器插件元数据与 ABI。
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use rb_core::baseline::{Baseline, BaselineDiff};
 use rb_core::checker::{
     BigFilesChecker, CheckerRegistry, CommitHabitsChecker, ConflictMarkersChecker,
     CustomRulesChecker, DepsHealthChecker, SecretsChecker, ZombieBranchesChecker,
 };
 use rb_core::engine::scan::scan_with_progress;
 use rb_core::git::GitRepo;
+use rb_core::model::finding::Finding;
 use rb_core::model::finding::Severity;
 use rb_core::plugin::{PluginChecker, WasmPlugin};
 use rb_core::rules::load_rules_json;
@@ -63,6 +65,9 @@ fn main() -> ExitCode {
     let mut rules_file: Option<PathBuf> = None;
     // WASM 检查器插件（可重复）；加载失败快速失败，不静默跳过。
     let mut plugins: Vec<PathBuf> = Vec::new();
+    // Report as Code 基线：显式指定才读取 / 写入（写入是仓库内第二种可选写入）。
+    let mut baseline: Option<PathBuf> = None;
+    let mut save_baseline: Option<PathBuf> = None;
     // 远程体检浅克隆深度（仅 scan-url 生效）。
     let mut depth: i32 = rb_core::git::DEFAULT_CLONE_DEPTH;
     while let Some(flag) = args.next() {
@@ -148,6 +153,20 @@ fn main() -> ExitCode {
                 };
                 plugins.push(PathBuf::from(raw));
             }
+            "--baseline" => {
+                let Some(raw) = args.next() else {
+                    eprintln!("--baseline 需要基线文件路径参数");
+                    return usage();
+                };
+                baseline = Some(PathBuf::from(raw));
+            }
+            "--save-baseline" => {
+                let Some(raw) = args.next() else {
+                    eprintln!("--save-baseline 需要基线文件路径参数");
+                    return usage();
+                };
+                save_baseline = Some(PathBuf::from(raw));
+            }
             other => {
                 eprintln!("未知选项: {other}");
                 return usage();
@@ -164,6 +183,8 @@ fn main() -> ExitCode {
         vuln_db,
         rules_file,
         plugins,
+        baseline,
+        save_baseline,
     };
     let outcome = if is_remote {
         // 远程体检：浅克隆到临时目录后复用本地扫描管线；TempDir RAII
@@ -215,12 +236,17 @@ struct ScanOptions {
     max_commits: Option<usize>,
     /// 大仓库性能闸门：只遍历最近 N 天的提交；None 表示不限。
     since_days: Option<u64>,
-    /// 离线漏洞库索引（JSONL）路径；None 时依赖维度仅做结构检查。
+    /// 离线漏洞库索引（JSONL / .jsonl.gz）路径；None 时自动发现内置索引，
+    /// 找不到 / 损坏则告警并退回仅结构检查。
     vuln_db: Option<PathBuf>,
     /// 自定义规则（JSON 数组）路径；None 时不注册自定义规则检查器。
     rules_file: Option<PathBuf>,
     /// WASM 检查器插件文件；空表示不加载插件。
     plugins: Vec<PathBuf>,
+    /// 已有基线文件（可选）；按 finding id 输出新增 / 已消除 / 既有。
+    baseline: Option<PathBuf>,
+    /// 保存本次扫描为基线文件（可选）；仅显式指定时写入。
+    save_baseline: Option<PathBuf>,
 }
 
 /// 返回 `Ok(true)` 表示存在 Critical finding（CI 应以退出码 2 标记）。
@@ -237,6 +263,8 @@ fn run_scan(path: &Path, options: &ScanOptions, repo_label: Option<&str>) -> Res
         vuln_db,
         rules_file,
         plugins,
+        baseline,
+        save_baseline,
     } = options;
     let (ci, json, quiet) = (*ci, *json, *quiet);
     let (max_commits, since_days) = (*max_commits, *since_days);
@@ -278,15 +306,24 @@ fn run_scan(path: &Path, options: &ScanOptions, repo_label: Option<&str>) -> Res
         registry.register(Box::new(PluginChecker::new(plugin)))?;
     }
 
+    // 基线显式指定：读取 / 解析失败快速失败（退出码 1），不静默当成空基线。
+    let baseline = match baseline {
+        Some(p) => Some(Baseline::load_from(p)?),
+        None => None,
+    };
+
     let history_since = since_days.map(|d| now_secs() - d as i64 * 86_400);
-    // 漏洞库缺失时不做匹配（依赖维度退化为结构检查），不因可选增强失败而中断扫描。
+    // 漏洞库是可选增强：显式 --vuln-db 失败快速报错（退出码 1）；未指定时自动
+    // 发现可执行文件旁 / 约定资源位置的索引，缺失或损坏仅告警并退回结构检查。
     let vuln_index = match vuln_db {
         Some(p) => {
-            let text = std::fs::read_to_string(p)
+            let bytes = std::fs::read(p)
                 .map_err(|e| rb_core::RbError::VulnDb(format!("读取 {}: {e}", p.display())))?;
-            Some(std::sync::Arc::new(rb_core::vuln::load_index(&text)?))
+            Some(std::sync::Arc::new(rb_core::vuln::load_index_bytes(
+                &bytes,
+            )?))
         }
-        None => None,
+        None => load_discovered_vuln_db(&vuln_db_candidate_dirs()),
     };
     let config = rb_core::checker::ScanConfig {
         max_commits,
@@ -297,6 +334,14 @@ fn run_scan(path: &Path, options: &ScanOptions, repo_label: Option<&str>) -> Res
     let mut report = scan_with_progress(path, &registry, None, None, &config)?;
     if let Some(label) = repo_label {
         report.repo_path = label.to_owned();
+    }
+
+    let baseline_diff = baseline.as_ref().map(|b| b.diff(&report.findings));
+    if let Some(p) = save_baseline {
+        let saved = Baseline::from_report(&report, now_secs());
+        saved.save_to(p)?;
+        // 确认信息走 stderr，避免污染 --json 的单行 JSON 输出。
+        eprintln!("已保存基线: {}", p.display());
     }
 
     let critical_count = report
@@ -315,6 +360,9 @@ fn run_scan(path: &Path, options: &ScanOptions, repo_label: Option<&str>) -> Res
         .filter(|f| f.severity == Severity::Info)
         .count();
 
+    // 带基线时门禁只看新增 Critical；未带基线保持既有「任一 Critical」口径。
+    let gate_critical = gate_critical_count(critical_count, baseline_diff.as_ref());
+
     // 限流必须显式告知：否则受限结论会被误读为全量结论。
     let scope = scope_note(max_commits, since_days);
 
@@ -327,8 +375,9 @@ fn run_scan(path: &Path, options: &ScanOptions, repo_label: Option<&str>) -> Res
             info_count,
             scope.as_deref(),
             plugin_names.len(),
+            baseline_diff.as_ref(),
         );
-        return Ok(critical_count > 0);
+        return Ok(gate_critical > 0);
     }
 
     if ci {
@@ -339,15 +388,94 @@ fn run_scan(path: &Path, options: &ScanOptions, repo_label: Option<&str>) -> Res
             warning_count,
             info_count,
             scope.as_deref(),
+            baseline_diff.as_ref(),
         );
-        return Ok(critical_count > 0);
+        return Ok(gate_critical > 0);
     }
 
     if !quiet {
-        print_human(&snap, &report, scope.as_deref(), rules_count, &plugin_names);
+        print_human(
+            &snap,
+            &report,
+            scope.as_deref(),
+            rules_count,
+            &plugin_names,
+            baseline_diff.as_ref(),
+        );
     }
 
-    Ok(critical_count > 0)
+    Ok(gate_critical > 0)
+}
+
+/// CI 门禁判定的 Critical 数：带基线时为新增 Critical，否则为当前全部 Critical。
+fn gate_critical_count(critical_count: usize, diff: Option<&BaselineDiff>) -> usize {
+    diff.map(|d| d.new_critical).unwrap_or(critical_count)
+}
+
+/// 随包漏洞库索引的约定文件名（明文与 gzip 两种形态）。
+const VULN_DB_FILE_NAMES: [&str; 2] = ["vuln-index.jsonl", "vuln-index.jsonl.gz"];
+
+/// 自动发现索引的候选目录（按优先级）：
+/// 1. 可执行文件所在目录（三平台 CLI 产物随附索引与服务端同目录）
+/// 2. 可执行文件旁 `resources/`（与桌面端资源布局一致的打包约定）
+/// 3. `../share/repobalance/`（系统包管理器的约定数据目录）
+fn vuln_db_candidate_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.to_path_buf());
+            dirs.push(dir.join("resources"));
+            if let Some(prefix) = dir.parent() {
+                dirs.push(prefix.join("share").join("repobalance"));
+            }
+        }
+    }
+    dirs
+}
+
+/// 在候选目录中查找第一个存在的约定索引文件（纯路径判断，便于单测）。
+fn discover_vuln_db(dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in dirs {
+        for name in VULN_DB_FILE_NAMES {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// 加载自动发现的漏洞库索引：缺失 / 损坏告警并返回 `None`，绝不阻断扫描。
+fn load_discovered_vuln_db(
+    dirs: &[PathBuf],
+) -> Option<std::sync::Arc<rb_core::model::vuln::VulnIndex>> {
+    let Some(path) = discover_vuln_db(dirs) else {
+        eprintln!(
+            "警告: 未找到内置漏洞库索引（vuln-index.jsonl / vuln-index.jsonl.gz），跳过漏洞匹配（依赖维度仅做结构检查）"
+        );
+        return None;
+    };
+    let loaded = std::fs::read(&path)
+        .map_err(|e| format!("读取 {}: {e}", path.display()))
+        .and_then(|bytes| rb_core::vuln::load_index_bytes(&bytes).map_err(|e| e.to_string()));
+    match loaded {
+        Ok(index) => {
+            eprintln!(
+                "已自动载入漏洞库: {} 条公告（{}）",
+                index.len(),
+                path.display()
+            );
+            Some(std::sync::Arc::new(index))
+        }
+        Err(e) => {
+            eprintln!(
+                "警告: 内置漏洞库索引不可用（{}），跳过漏洞匹配: {e}",
+                path.display()
+            );
+            None
+        }
+    }
 }
 
 /// 历史范围受限时的告知文案；未限流返回 `None`。
@@ -374,6 +502,7 @@ fn print_human(
     scope: Option<&str>,
     rules_count: usize,
     plugin_names: &[String],
+    baseline: Option<&BaselineDiff>,
 ) {
     if let Some(s) = scope {
         println!("  ⚠ {s}");
@@ -421,6 +550,31 @@ fn print_human(
             println!("        建议: {}", f.suggestion);
         }
     }
+    if let Some(diff) = baseline {
+        println!(
+            "  基线对比: 新增 {} 条（Critical {} / Warning {} / Info {}）· 已消除 {} 条 · 既有 {} 条",
+            diff.new_count(),
+            diff.new_critical,
+            diff.new_warning,
+            diff.new_info,
+            diff.resolved_count(),
+            diff.existing_count()
+        );
+        for f in &diff.new_findings {
+            println!("    + [新增] {} — {}", f.id, f.title);
+        }
+        for f in &diff.resolved_findings {
+            println!("    - [已消除] {} — {}", f.id, f.title);
+        }
+    }
+}
+
+fn severity_upper(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Critical => "CRITICAL",
+        Severity::Warning => "WARNING",
+        Severity::Info => "INFO",
+    }
 }
 
 fn print_ci(
@@ -430,6 +584,7 @@ fn print_ci(
     warning: usize,
     info: usize,
     scope: Option<&str>,
+    baseline: Option<&BaselineDiff>,
 ) {
     let total_score = report
         .scores
@@ -446,24 +601,97 @@ fn print_ci(
         "发现: {} 条 (Critical={critical}, Warning={warning}, Info={info})",
         report.findings.len()
     );
-    if !report.findings.is_empty() {
+    if let Some(diff) = baseline {
+        println!(
+            "基线对比: 新增 {} 条 (Critical={}, Warning={}, Info={}), 已消除 {} 条, 既有 {} 条",
+            diff.new_count(),
+            diff.new_critical,
+            diff.new_warning,
+            diff.new_info,
+            diff.resolved_count(),
+            diff.existing_count()
+        );
+        if !diff.new_findings.is_empty() {
+            println!("--- 新增结论 ---");
+            for f in &diff.new_findings {
+                let tag = severity_upper(f.severity);
+                println!("[NEW][{tag}] {f_id}: {title}", f_id = f.id, title = f.title);
+            }
+        }
+        if !diff.resolved_findings.is_empty() {
+            println!("--- 已消除结论 ---");
+            for f in &diff.resolved_findings {
+                let tag = severity_upper(f.severity);
+                println!(
+                    "[RESOLVED][{tag}] {f_id}: {title}",
+                    f_id = f.id,
+                    title = f.title
+                );
+            }
+        }
+        if !diff.existing_findings.is_empty() {
+            println!("--- 既有结论 ---");
+            for f in &diff.existing_findings {
+                let tag = severity_upper(f.severity);
+                println!(
+                    "[EXISTING][{tag}] {f_id}: {title}",
+                    f_id = f.id,
+                    title = f.title
+                );
+            }
+        }
+    } else if !report.findings.is_empty() {
         println!("---");
         for f in &report.findings {
-            let tag = match f.severity {
-                Severity::Critical => "CRITICAL",
-                Severity::Warning => "WARNING",
-                Severity::Info => "INFO",
-            };
+            let tag = severity_upper(f.severity);
             println!("[{tag}] {f_id}: {title}", f_id = f.id, title = f.title);
         }
     }
-    if critical > 0 {
+    if let Some(diff) = baseline {
+        if diff.new_critical > 0 {
+            eprintln!(
+                "CI FAIL: 存在 {} 条新增 Critical 问题（基线对比）",
+                diff.new_critical
+            );
+        } else if critical > 0 {
+            println!(
+                "CI PASS: 无新增 Critical 问题（基线对比；当前 {critical} 条 Critical 均已在基线中）"
+            );
+        } else {
+            println!("CI PASS: 无新增 Critical 问题（基线对比）");
+        }
+    } else if critical > 0 {
         eprintln!("CI FAIL: 存在 {critical} 条 Critical 问题");
     } else {
         println!("CI PASS: 无 Critical 问题");
     }
 }
 
+fn severity_lower(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Critical => "critical",
+        Severity::Warning => "warning",
+        Severity::Info => "info",
+    }
+}
+
+fn finding_brief(f: &Finding) -> serde_json::Value {
+    serde_json::json!({
+        "id": f.id,
+        "severity": severity_lower(f.severity),
+        "title": f.title,
+    })
+}
+
+fn baseline_finding_brief(f: &rb_core::baseline::BaselineFinding) -> serde_json::Value {
+    serde_json::json!({
+        "id": f.id,
+        "severity": severity_lower(f.severity),
+        "title": f.title,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn print_json(
     snap: &rb_core::model::snapshot::RepoSnapshot,
     report: &rb_core::model::report::ScanReport,
@@ -472,65 +700,90 @@ fn print_json(
     info: usize,
     scope: Option<&str>,
     plugin_count: usize,
+    baseline: Option<&BaselineDiff>,
 ) {
-    let total_score = report
-        .scores
-        .total()
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| "null".to_owned());
-    let findings_json: Vec<String> = report
-        .findings
-        .iter()
-        .map(|f| {
-            let sev = match f.severity {
-                Severity::Critical => "critical",
-                Severity::Warning => "warning",
-                Severity::Info => "info",
-            };
-            format!(
-                r#"{{"id":"{}","severity":"{}","title":"{}"}}"#,
-                json_escape(&f.id),
-                sev,
-                json_escape(&f.title)
-            )
-        })
-        .collect();
-    // scope 为 null（全量）或字符串（受限文案），供 CI 侧如实记录本次覆盖范围。
-    let scope_json = match scope {
-        Some(s) => format!("\"{}\"", json_escape(s)),
-        None => "null".to_owned(),
-    };
-    // 各检查器 check 阶段耗时（camelCase 键对齐 totalScore/findingCount 风格）。
-    let timings_json: Vec<String> = report
+    println!(
+        "{}",
+        json_report(
+            snap,
+            report,
+            critical,
+            warning,
+            info,
+            scope,
+            plugin_count,
+            baseline
+        )
+    );
+}
+
+/// 构造 `--json` 的单行报告 JSON（独立函数便于单测 schemaVersion / 基线字段）。
+#[allow(clippy::too_many_arguments)]
+fn json_report(
+    snap: &rb_core::model::snapshot::RepoSnapshot,
+    report: &rb_core::model::report::ScanReport,
+    critical: usize,
+    warning: usize,
+    info: usize,
+    scope: Option<&str>,
+    plugin_count: usize,
+    baseline: Option<&BaselineDiff>,
+) -> String {
+    let total_score = report.scores.total().map(serde_json::Value::from);
+    let findings: Vec<serde_json::Value> = report.findings.iter().map(finding_brief).collect();
+    let timings: Vec<serde_json::Value> = report
         .checker_timings
         .iter()
         .map(|t| {
-            format!(
-                r#"{{"checkerId":"{}","durationMs":{}}}"#,
-                json_escape(&t.checker_id),
-                t.duration_ms
-            )
+            serde_json::json!({
+                "checkerId": t.checker_id,
+                "durationMs": t.duration_ms,
+            })
         })
         .collect();
-    // 内容读取跳过统计：CLI --json 同样如实标注未参与文本检查的文件数。
     let skipped = &report.content_skipped;
-    println!(
-        r#"{{"repo":"{}","totalScore":{},"findingCount":{},"critical":{},"warning":{},"info":{},"scope":{},"pluginCount":{},"checkerTimings":[{}],"contentSkipped":{{"oversized":{},"budgetExhausted":{},"binary":{},"readError":{}}},"findings":[{}]}}"#,
-        json_escape(&snap.path),
-        total_score,
-        report.findings.len(),
-        critical,
-        warning,
-        info,
-        scope_json,
-        plugin_count,
-        timings_json.join(","),
-        skipped.oversized,
-        skipped.budget_exhausted,
-        skipped.binary,
-        skipped.read_error,
-        findings_json.join(",")
-    );
+    let baseline_json = match baseline {
+        Some(diff) => serde_json::json!({
+            "baselineFindingCount": diff.baseline_finding_count,
+            "currentFindingCount": diff.current_finding_count,
+            "newCount": diff.new_count(),
+            "resolvedCount": diff.resolved_count(),
+            "existingCount": diff.existing_count(),
+            "newCriticalCount": diff.new_critical,
+            "newWarningCount": diff.new_warning,
+            "newInfoCount": diff.new_info,
+            "new": diff.new_findings.iter().map(finding_brief).collect::<Vec<_>>(),
+            "resolved": diff.resolved_findings.iter().map(baseline_finding_brief).collect::<Vec<_>>(),
+            "existing": diff.existing_findings.iter().map(finding_brief).collect::<Vec<_>>(),
+        }),
+        None => serde_json::Value::Null,
+    };
+    let schema_version = if report.schema_version.is_empty() {
+        rb_core::model::report::REPORT_SCHEMA_VERSION
+    } else {
+        report.schema_version.as_str()
+    };
+    let report_json = serde_json::json!({
+        "schemaVersion": schema_version,
+        "repo": snap.path,
+        "totalScore": total_score.unwrap_or(serde_json::Value::Null),
+        "findingCount": report.findings.len(),
+        "critical": critical,
+        "warning": warning,
+        "info": info,
+        "scope": scope,
+        "pluginCount": plugin_count,
+        "checkerTimings": timings,
+        "contentSkipped": {
+            "oversized": skipped.oversized,
+            "budgetExhausted": skipped.budget_exhausted,
+            "binary": skipped.binary,
+            "readError": skipped.read_error,
+        },
+        "baseline": baseline_json,
+        "findings": findings,
+    });
+    serde_json::to_string(&report_json).unwrap_or_else(|_| "{}".to_owned())
 }
 
 /// 当前 Unix 秒（系统调用失败时回退 0——仅用于时间窗换算，不参与结论）。
@@ -539,24 +792,6 @@ fn now_secs() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or_default()
-}
-
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            // RFC 8259：所有 U+0000..=U+001F 必须转义——文件名 / 提交摘要里的
-            // 垂直制表、换页等裸控制字符会让 jq / JSON.parse 解析失败
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// 用法提示路径统一为非零退出码。
@@ -664,17 +899,20 @@ fn usage() -> ExitCode {
     eprintln!("  --quiet           静默模式：不输出详情，仅按退出码反映结果");
     eprintln!("  --max-commits N   只遍历最新 N 个提交（大仓库提速，默认不限）");
     eprintln!("  --since-days N    只遍历最近 N 天的提交（大仓库提速，默认不限）");
-    eprintln!("  --vuln-db FILE    离线漏洞库索引（JSONL）；不指定则不做漏洞匹配");
+    eprintln!("  --vuln-db FILE    离线漏洞库索引（JSONL / .jsonl.gz）；不指定则自动发现内置索引");
     eprintln!("  --rules FILE      自定义规则（JSON 数组）；不指定则不启用自定义规则");
     eprintln!("  --plugin FILE     WASM 检查器插件（可重复）；加载失败即退出码 1");
+    eprintln!("  --baseline FILE   基线文件：按 finding id 对比输出新增 / 已消除 / 既有");
+    eprintln!("  --save-baseline FILE");
+    eprintln!("                    将本次扫描结论原子写入基线文件（显式触发；约定路径 .repobalance/baseline.json）");
     eprintln!();
     eprintln!("scan-url 专用:");
     eprintln!("  --depth N         浅克隆深度（默认 1，即只取最新一次提交）");
     eprintln!();
     eprintln!("退出码（scan / scan-url）:");
-    eprintln!("  0  无 Critical 问题");
+    eprintln!("  0  无 Critical 问题（带 --baseline 时为无新增 Critical）");
     eprintln!("  1  运行错误");
-    eprintln!("  2  存在 Critical 问题");
+    eprintln!("  2  存在 Critical 问题（带 --baseline 时为存在新增 Critical）");
     eprintln!();
     eprintln!("退出码（rb ignore）:");
     eprintln!("  0  规则检查通过（或仓库未配置忽略规则）");
@@ -687,17 +925,332 @@ fn usage() -> ExitCode {
 }
 
 #[cfg(test)]
+#[allow(non_snake_case)]
 mod tests {
     use super::*;
+    use rb_core::baseline::{BaselineFinding, BASELINE_SCHEMA_VERSION};
+    use rb_core::model::finding::Category;
+    use rb_core::model::report::{ScanReport, Scores};
+    use rb_core::model::snapshot::RepoSnapshot;
 
-    /// `--json` 输出的字符串必须始终是合法 JSON：控制字符（文件名里的
-    /// 垂直制表 / 换页等）一律转 `\u{xxxx}`，引号反斜杠照常转义。
+    fn finding(id: &str, severity: Severity) -> Finding {
+        Finding {
+            id: id.into(),
+            severity,
+            category: Category::Structure,
+            title: format!("title {id}"),
+            evidence: "evidence".into(),
+            suggestion: "suggestion".into(),
+        }
+    }
+
+    fn snapshot(path: &str) -> RepoSnapshot {
+        RepoSnapshot {
+            path: path.into(),
+            branch_count: 1,
+            branches: vec!["main".into()],
+            commit_count: 1,
+            recent_commits: Vec::new(),
+            file_count: 1,
+            total_bytes: 1,
+            dep_manifests: Vec::new(),
+        }
+    }
+
+    fn report(findings: Vec<Finding>) -> ScanReport {
+        ScanReport {
+            schema_version: rb_core::model::report::REPORT_SCHEMA_VERSION.into(),
+            repo_path: "/tmp/demo".into(),
+            findings,
+            scores: Scores {
+                structure: Some(100),
+                history: None,
+                branches: None,
+                deps: None,
+                security: None,
+            },
+            started_at: 1,
+            duration_ms: 2,
+            checker_timings: Vec::new(),
+            content_skipped: Default::default(),
+            engine_version: "0.5.0".into(),
+        }
+    }
+
+    /// 带基线时门禁只按新增 Critical 判定；未带基线保持任一 Critical 口径。
     #[test]
-    fn json_escape_控制字符与引号反斜杠() {
-        assert_eq!(json_escape("a\u{b}b"), "a\\u000bb");
-        assert_eq!(json_escape("\u{1}"), "\\u0001");
-        assert_eq!(json_escape("a\"b\\c\nd\te"), "a\\\"b\\\\c\\nd\\te");
-        // 常见路径 / 中文原样保留
-        assert_eq!(json_escape("src/main.rs 摘要"), "src/main.rs 摘要");
+    fn 门禁口径_带基线仅看新增Critical() {
+        let baseline = Baseline {
+            schema_version: BASELINE_SCHEMA_VERSION.into(),
+            created_at: 1,
+            repo_path: "/tmp/demo".into(),
+            total_score: Some(85),
+            findings: vec![BaselineFinding {
+                id: "old.critical".into(),
+                severity: Severity::Critical,
+                category: Some(Category::Security),
+                title: "old".into(),
+            }],
+        };
+        let existing_only = baseline.diff(&[finding("old.critical", Severity::Critical)]);
+        assert_eq!(existing_only.new_critical, 0);
+        assert_eq!(
+            gate_critical_count(1, Some(&existing_only)),
+            0,
+            "既有 Critical 在带基线时不应失败"
+        );
+        assert_eq!(
+            gate_critical_count(1, None),
+            1,
+            "未带基线时任一 Critical 都应失败"
+        );
+
+        let with_new = baseline.diff(&[
+            finding("old.critical", Severity::Critical),
+            finding("new.critical", Severity::Critical),
+            finding("new.warning", Severity::Warning),
+        ]);
+        assert_eq!(gate_critical_count(2, Some(&with_new)), 1);
+    }
+
+    /// `--json` 顶层含 schemaVersion；无基线时 baseline 为 null，有基线时携带三类 diff。
+    #[test]
+    fn json报告_含schemaVersion与基线字段() {
+        let snap = snapshot("/tmp/demo");
+        let rep = report(vec![
+            finding("old.critical", Severity::Critical),
+            finding("new.warning", Severity::Warning),
+        ]);
+        let no_baseline = json_report(&snap, &rep, 1, 1, 0, None, 0, None);
+        let value: serde_json::Value = serde_json::from_str(&no_baseline).unwrap();
+        assert_eq!(value["schemaVersion"], "1");
+        assert!(value["baseline"].is_null());
+        assert_eq!(value["findings"][0]["id"], "old.critical");
+
+        let baseline = Baseline {
+            schema_version: BASELINE_SCHEMA_VERSION.into(),
+            created_at: 1,
+            repo_path: "/tmp/demo".into(),
+            total_score: Some(85),
+            findings: vec![
+                BaselineFinding {
+                    id: "old.critical".into(),
+                    severity: Severity::Critical,
+                    category: Some(Category::Security),
+                    title: "old".into(),
+                },
+                BaselineFinding {
+                    id: "resolved.info".into(),
+                    severity: Severity::Info,
+                    category: Some(Category::Structure),
+                    title: "resolved".into(),
+                },
+            ],
+        };
+        let diff = baseline.diff(&rep.findings);
+        let with_baseline = json_report(&snap, &rep, 1, 1, 0, None, 0, Some(&diff));
+        let value: serde_json::Value = serde_json::from_str(&with_baseline).unwrap();
+        let base = &value["baseline"];
+        assert_eq!(base["baselineFindingCount"], 2);
+        assert_eq!(base["currentFindingCount"], 2);
+        assert_eq!(base["newCount"], 1);
+        assert_eq!(base["resolvedCount"], 1);
+        assert_eq!(base["existingCount"], 1);
+        assert_eq!(base["newCriticalCount"], 0);
+        assert_eq!(base["new"][0]["id"], "new.warning");
+        assert_eq!(base["resolved"][0]["id"], "resolved.info");
+        assert_eq!(base["existing"][0]["id"], "old.critical");
+    }
+
+    /// 最小 git 仓库夹具：初始化并提交一个文件。
+    fn init_repo(dir: &Path, files: &[(&str, &[u8])], msg: &str) {
+        let repo = git2::Repository::init(dir).unwrap();
+        let mut index = repo.index().unwrap();
+        for (path, content) in files {
+            let full = dir.join(path);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&full, content).unwrap();
+            index.add_path(Path::new(path)).unwrap();
+        }
+        let tree_id = index.write_tree().unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::new(
+            "fixture",
+            "fixture@test.local",
+            &git2::Time::new(1_700_000_000, 0),
+        )
+        .unwrap();
+        let parent = match repo.head() {
+            Ok(head) => Some(repo.find_commit(head.target().unwrap()).unwrap()),
+            Err(_) => None,
+        };
+        let parents: Vec<_> = parent.iter().collect();
+        repo.commit(Some("HEAD"), &sig, &sig, msg, &tree, &parents)
+            .unwrap();
+    }
+
+    fn commit_change(dir: &Path, files: &[(&str, &[u8])], remove: Option<&str>, msg: &str) {
+        let repo = git2::Repository::open(dir).unwrap();
+        let mut index = repo.index().unwrap();
+        for (path, content) in files {
+            let full = dir.join(path);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&full, content).unwrap();
+            index.add_path(Path::new(path)).unwrap();
+        }
+        if let Some(path) = remove {
+            std::fs::remove_file(dir.join(path)).unwrap();
+            index.remove_path(Path::new(path)).unwrap();
+        }
+        let tree_id = index.write_tree().unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::new(
+            "fixture",
+            "fixture@test.local",
+            &git2::Time::new(1_700_000_060, 0),
+        )
+        .unwrap();
+        let parent = repo
+            .find_commit(repo.head().unwrap().target().unwrap())
+            .unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, msg, &tree, &[&parent])
+            .unwrap();
+    }
+
+    fn options_for(baseline: Option<PathBuf>, save_baseline: Option<PathBuf>) -> ScanOptions {
+        ScanOptions {
+            ci: true,
+            json: false,
+            quiet: false,
+            max_commits: None,
+            since_days: None,
+            vuln_db: None,
+            rules_file: None,
+            plugins: Vec::new(),
+            baseline,
+            save_baseline,
+        }
+    }
+
+    /// 端到端：显式保存基线 → 仓库新增 Critical → 带基线按新增判定；
+    /// 基线更新后同一 Critical 不再导致失败（退出码口径）。
+    #[test]
+    fn 基线端到端_保存后仅新增Critical导致失败() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo, &[("README.md", b"hello")], "init");
+        let baseline_path = dir.path().join(".repobalance/baseline.json");
+
+        // 1) 空结论基线：保存成功、无 Critical。
+        let ok = run_scan(&repo, &options_for(None, Some(baseline_path.clone())), None).unwrap();
+        assert!(!ok);
+        assert!(baseline_path.is_file());
+
+        // 2) 引入历史大文件（工作区已删除 → Critical）但尚未更新基线：新增 Critical → 失败。
+        let big = vec![b'x'; 1_100_000];
+        commit_change(&repo, &[("big.bin", &big)], None, "add big file");
+        commit_change(&repo, &[], Some("big.bin"), "remove big file");
+        let failed =
+            run_scan(&repo, &options_for(Some(baseline_path.clone()), None), None).unwrap();
+        assert!(failed, "新增 Critical 应导致退出码 2");
+
+        // 3) 重新保存基线（无 --baseline 时仍按任一 Critical 口径失败，但基线落盘）。
+        let failed_save =
+            run_scan(&repo, &options_for(None, Some(baseline_path.clone())), None).unwrap();
+        assert!(failed_save);
+        let saved = Baseline::load_from(&baseline_path).unwrap();
+        assert!(saved
+            .findings
+            .iter()
+            .any(|f| f.id == "big-files.history:big.bin"));
+
+        // 4) 同一 Critical 已在基线中：带基线不再失败。
+        let passed =
+            run_scan(&repo, &options_for(Some(baseline_path.clone()), None), None).unwrap();
+        assert!(!passed, "既有 Critical 在带基线时不应失败");
+    }
+
+    /// 显式 --baseline 文件不存在时快速失败（main 映射退出码 1）。
+    #[test]
+    fn 基线缺失_返回错误() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo, &[("README.md", b"hello")], "init");
+        let err = run_scan(
+            &repo,
+            &options_for(Some(dir.path().join("missing.json")), None),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("基线"), "{err}");
+    }
+
+    /// 自动发现：按候选目录优先级查找约定文件名；缺失返回 None。
+    #[test]
+    fn 自动发现漏洞库_按目录优先级查找() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("bin");
+        let second = root.path().join("bin/resources");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        assert!(discover_vuln_db(&[first.clone(), second.clone()]).is_none());
+
+        std::fs::write(second.join("vuln-index.jsonl.gz"), b"gz").unwrap();
+        assert_eq!(
+            discover_vuln_db(&[first.clone(), second.clone()]),
+            Some(second.join("vuln-index.jsonl.gz"))
+        );
+        // 同目录明文优先于 gz，前序目录优先于后序目录。
+        std::fs::write(second.join("vuln-index.jsonl"), b"jsonl").unwrap();
+        assert_eq!(
+            discover_vuln_db(&[first.clone(), second.clone()]),
+            Some(second.join("vuln-index.jsonl"))
+        );
+        std::fs::write(first.join("vuln-index.jsonl.gz"), b"gz").unwrap();
+        assert_eq!(
+            discover_vuln_db(&[first.clone(), second]),
+            Some(first.join("vuln-index.jsonl.gz"))
+        );
+    }
+
+    /// 自动发现索引：gzip / 明文均可载入；损坏或缺失告警并返回 None（不中断扫描）。
+    #[test]
+    fn 自动发现漏洞库_支持gz且损坏不阻断() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cli");
+        std::fs::create_dir_all(&dir).unwrap();
+        let jsonl = concat!(
+            "# repobalance-vuln-index version=v0.6.0 updated=2026-12-20 ecosystems=npm\n",
+            r#"{"id":"GHSA-1","eco":"npm","pkg":"lodash","ranges":[{"introduced":"0","fixed":"4.17.21"}]}"#,
+            "\n"
+        );
+        let gz_path = dir.join("vuln-index.jsonl.gz");
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(jsonl.as_bytes()).unwrap();
+        std::fs::write(&gz_path, encoder.finish().unwrap()).unwrap();
+        let loaded = load_discovered_vuln_db(std::slice::from_ref(&dir)).unwrap();
+        assert_eq!(loaded.len(), 1);
+
+        // 损坏的 gz：告警并退回无索引，不 panic、不返回 Some。
+        std::fs::remove_file(&gz_path).unwrap();
+        std::fs::write(dir.join("vuln-index.jsonl.gz"), b"not gzip at all").unwrap();
+        assert!(load_discovered_vuln_db(std::slice::from_ref(&dir)).is_none());
+
+        // 目录里没有索引：返回 None。
+        let empty = root.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(load_discovered_vuln_db(&[empty]).is_none());
     }
 }

@@ -42,6 +42,31 @@ def md_cell(text) -> str:
     )
 
 
+def append_findings_table(lines: list[str], findings: list) -> None:
+    """把结论列表渲染为 Markdown 表格；超过 TOP_FINDINGS 的部分折叠进 <details>。"""
+    lines.append("| 严重度 | 问题 |")
+    lines.append("|---|---|")
+    for f in findings[:TOP_FINDINGS]:
+        icon = SEVERITY_ICON.get(f.get("severity", ""), "•")
+        lines.append(
+            f"| {icon} {f.get('severity', '')} | `{md_cell(f.get('id', ''))}` {md_cell(f.get('title', ''))} |"
+        )
+    rest = findings[TOP_FINDINGS:]
+    if rest:
+        lines.append("")
+        lines.append(f"<details><summary>其余 {len(rest)} 条结论</summary>")
+        lines.append("")
+        lines.append("| 严重度 | 问题 |")
+        lines.append("|---|---|")
+        for f in rest:
+            icon = SEVERITY_ICON.get(f.get("severity", ""), "•")
+            lines.append(
+                f"| {icon} {f.get('severity', '')} | `{md_cell(f.get('id', ''))}` {md_cell(f.get('title', ''))} |"
+            )
+        lines.append("")
+        lines.append("</details>")
+
+
 def format_comment(report: dict) -> str:
     """报告 JSON → Markdown。报告字段口径见 `rb scan --json`。"""
     total = report.get("totalScore")
@@ -50,6 +75,7 @@ def format_comment(report: dict) -> str:
     info = report.get("info", 0)
     scope = report.get("scope")
     findings = report.get("findings", [])
+    baseline = report.get("baseline")
 
     if total is not None:
         head = f"**总分 {total}/100**（未覆盖维度不参与平均）"
@@ -64,26 +90,50 @@ def format_comment(report: dict) -> str:
     ]
     if scope:
         lines.append(f"> 扫描范围：{scope}（受限扫描的结论不等同于全量结论）")
+    if isinstance(baseline, dict):
+        new_critical = baseline.get("newCriticalCount", 0)
+        lines.append(
+            f"> 基线对比：🆕 新增 {baseline.get('newCount', 0)} 条"
+            f"（其中 Critical {new_critical}）· ✅ 已消除 {baseline.get('resolvedCount', 0)} 条"
+            f" · 📌 既有 {baseline.get('existingCount', 0)} 条；"
+            "门禁仅拦截新增 Critical。"
+        )
     lines.append("")
 
-    if findings:
-        lines.append("| 严重度 | 问题 |")
-        lines.append("|---|---|")
-        for f in findings[:TOP_FINDINGS]:
-            icon = SEVERITY_ICON.get(f.get("severity", ""), "•")
-            lines.append(f"| {icon} {f.get('severity', '')} | `{md_cell(f.get('id', ''))}` {md_cell(f.get('title', ''))} |")
-        rest = findings[TOP_FINDINGS:]
-        if rest:
+    if isinstance(baseline, dict):
+        new_findings = baseline.get("new") or []
+        resolved_findings = baseline.get("resolved") or []
+        existing_findings = baseline.get("existing") or []
+        lines.append(f"### 🆕 新增结论（{len(new_findings)}）")
+        lines.append("")
+        if new_findings:
+            append_findings_table(lines, new_findings)
+        elif baseline.get("newCount", 0) == 0:
+            lines.append("没有新增结论。")
+        else:
+            lines.append("没有新增结论明细（报告仅提供计数）。")
+        lines.append("")
+
+        lines.append(f"### ✅ 已消除结论（{len(resolved_findings)}）")
+        lines.append("")
+        if resolved_findings:
+            append_findings_table(lines, resolved_findings)
+        elif baseline.get("resolvedCount", 0) == 0:
+            lines.append("没有已消除结论。")
+        else:
+            lines.append("没有已消除结论明细（报告仅提供计数）。")
+        lines.append("")
+
+        if existing_findings:
+            lines.append(
+                f"<details><summary>📌 既有结论 {len(existing_findings)} 条（已在基线中）</summary>"
+            )
             lines.append("")
-            lines.append(f"<details><summary>其余 {len(rest)} 条结论</summary>")
-            lines.append("")
-            lines.append("| 严重度 | 问题 |")
-            lines.append("|---|---|")
-            for f in rest:
-                icon = SEVERITY_ICON.get(f.get("severity", ""), "•")
-                lines.append(f"| {icon} {f.get('severity', '')} | `{md_cell(f.get('id', ''))}` {md_cell(f.get('title', ''))} |")
+            append_findings_table(lines, existing_findings)
             lines.append("")
             lines.append("</details>")
+    elif findings:
+        append_findings_table(lines, findings)
     else:
         lines.append("没有结论：五个维度全部通过。")
 
@@ -95,6 +145,15 @@ def format_comment(report: dict) -> str:
         "",
     ]
     return "\n".join(lines)
+
+
+def truncate_body(full: str, limit: int = MAX_BODY_CHARS) -> str:
+    """按行边界截断评论正文：硬截在字符中间会把表格行 / <details> 切成破损结构。"""
+    if len(full) <= limit:
+        return full
+    cut = full[:limit]
+    nl = cut.rfind("\n")
+    return cut[:nl] if nl > 0 else cut
 
 
 def api_request(method: str, url: str, token: str, payload: dict | None = None) -> dict:
@@ -143,14 +202,8 @@ def main() -> int:
         print(f"[repobalance] 错误: 无法读取报告 {report_path}: {e}", file=sys.stderr)
         return 1
 
-    # 行边界截断：硬截在字符中间会把表格行 / <details> 切成破损结构
     full = format_comment(report)
-    if len(full) > MAX_BODY_CHARS:
-        cut = full[:MAX_BODY_CHARS]
-        nl = cut.rfind("\n")
-        body = cut[:nl] if nl > 0 else cut
-    else:
-        body = full
+    body = truncate_body(full)
 
     if "--print" in argv:
         print(body)

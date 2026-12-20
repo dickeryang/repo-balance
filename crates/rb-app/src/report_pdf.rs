@@ -532,6 +532,7 @@ mod tests {
 
     fn fixture() -> ScanReportDto {
         ScanReportDto {
+            schema_version: rb_core::model::report::REPORT_SCHEMA_VERSION.into(),
             repo_path: "/tmp/demo \"仓库\"\n路径含转义".to_owned(),
             findings: vec![FindingDto {
                 id: "secrets.env-file:.env".to_owned(),

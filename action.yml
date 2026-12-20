@@ -15,6 +15,10 @@ inputs:
     description: '附加 CLI 参数，如 --max-commits 500 / --since-days 180 / --rules ci/rules.json / --vuln-db ci/vuln.jsonl / --plugin ci/plugin.wasm'
     required: false
     default: ''
+  baseline:
+    description: 'Report as Code 基线文件路径（如 .repobalance/baseline.json，相对工作区；需 CLI v0.6.0+）。提供后仅新增 Critical 导致任务失败，并输出新增 / 已消除 / 既有计数；留空保持任一 Critical 失败口径'
+    required: false
+    default: ''
   cli-version:
     description: 'rb CLI 的来源 Release tag（latest 或 v0.5.0 这样的具体 tag）'
     required: false
@@ -41,10 +45,22 @@ outputs:
     description: '总分（已覆盖维度平均；全部维度 N/A 时为空）'
     value: ${{ steps.scan.outputs.total_score }}
   critical-count:
-    description: 'Critical 结论数量'
+    description: '当前扫描的 Critical 结论总数'
     value: ${{ steps.scan.outputs.critical_count }}
+  new-critical-count:
+    description: '新增 Critical 结论数（启用 baseline 时为相对基线新增的 Critical；未启用时等于 critical-count）'
+    value: ${{ steps.scan.outputs.new_critical_count }}
+  new-count:
+    description: '新增结论总数（未启用 baseline 时等于当前结论数）'
+    value: ${{ steps.scan.outputs.new_count }}
+  resolved-count:
+    description: '已消除结论数（相对 baseline；未启用时为 0）'
+    value: ${{ steps.scan.outputs.resolved_count }}
+  existing-count:
+    description: '既有结论数（相对 baseline；未启用时为 0）'
+    value: ${{ steps.scan.outputs.existing_count }}
   conclusion:
-    description: 'pass 或 critical'
+    description: 'pass 或 critical（启用 baseline 时按新增 Critical 判定，否则按任一 Critical 判定）'
     value: ${{ steps.scan.outputs.conclusion }}
 
 runs:
@@ -91,9 +107,12 @@ runs:
         RB_PATH: ${{ inputs.path }}
         RB_ARGS: ${{ inputs.args }}
         RB_FAIL_ON: ${{ inputs.fail-on }}
+        RB_BASELINE: ${{ inputs.baseline }}
+        RB_CLI_VERSION: ${{ inputs.cli-version }}
       run: |
         set -euo pipefail
         report="repobalance-report.json"
+        : > "$report"
         code=0
         # 用 shlex 解析 args（支持带空格的路径 / 引号），逐项作为独立参数传入。
         args=()
@@ -104,9 +123,18 @@ runs:
         for t in shlex.split(sys.argv[1]):
             sys.stdout.write(t + "\0")
         ' "$RB_ARGS")
+        # baseline 需要 rb v0.6.0+：旧 CLI 不认识 --baseline，提前给出明确错误。
+        if [[ -n "$RB_BASELINE" ]]; then
+          help_text="$("$RB_BIN" --help 2>&1 || true)"
+          if [[ "$help_text" != *"--baseline"* ]]; then
+            echo "::error::baseline 输入需要 RepoBalance CLI v0.6.0+（当前 cli-version=${RB_CLI_VERSION} 不支持 --baseline）；请升级 cli-version 或移除 baseline 输入"
+            exit 1
+          fi
+          args+=(--baseline "$RB_BASELINE")
+        fi
         "$RB_BIN" scan "$RB_PATH" --json "${args[@]}" > "$report" || code=$?
-        if [[ "$code" -eq 1 ]]; then
-          echo "::error::rb 体检运行出错（仓库无法打开 / 参数非法等），详见上方日志"
+        if [[ "$code" -ne 0 && "$code" -ne 2 ]]; then
+          echo "::error::rb 体检运行出错（退出码 $code：仓库无法打开 / 参数非法 / 基线文件不可读等），详见上方日志"
           exit 1
         fi
         # 结果直接写入 GITHUB_OUTPUT 文件（不经 eval，避免引号与换行陷阱）
@@ -115,14 +143,41 @@ runs:
         data = json.load(open(sys.argv[1], encoding="utf-8"))
         with open(sys.argv[2], "a", encoding="utf-8") as out:
             total = data.get("totalScore")
+            critical = data.get("critical", 0)
+            findings = data.get("findings", [])
+            baseline = data.get("baseline")
+            baseline_active = isinstance(baseline, dict)
+            if baseline_active:
+                new_critical = baseline.get("newCriticalCount", 0)
+                new_count = baseline.get("newCount", 0)
+                resolved_count = baseline.get("resolvedCount", 0)
+                existing_count = baseline.get("existingCount", 0)
+                gate = new_critical
+            else:
+                new_critical = critical
+                new_count = len(findings) if isinstance(findings, list) else data.get("findingCount", 0)
+                resolved_count = 0
+                existing_count = 0
+                gate = critical
             out.write("total_score=" + (str(total) if total is not None else "") + "\n")
-            out.write("critical_count=" + str(data.get("critical", 0)) + "\n")
-            out.write("conclusion=" + ("critical" if data.get("critical", 0) > 0 else "pass") + "\n")
+            out.write("critical_count=" + str(critical) + "\n")
+            out.write("new_critical_count=" + str(new_critical) + "\n")
+            out.write("new_count=" + str(new_count) + "\n")
+            out.write("resolved_count=" + str(resolved_count) + "\n")
+            out.write("existing_count=" + str(existing_count) + "\n")
+            out.write("baseline_active=" + ("1" if baseline_active else "0") + "\n")
+            out.write("conclusion=" + ("critical" if gate > 0 else "pass") + "\n")
         ' "$report" "$GITHUB_OUTPUT"
         conclusion="$(grep -m1 "^conclusion=" "$GITHUB_OUTPUT" | cut -d= -f2)"
         critical_count="$(grep -m1 "^critical_count=" "$GITHUB_OUTPUT" | cut -d= -f2)"
+        new_critical_count="$(grep -m1 "^new_critical_count=" "$GITHUB_OUTPUT" | cut -d= -f2)"
+        baseline_active="$(grep -m1 "^baseline_active=" "$GITHUB_OUTPUT" | cut -d= -f2)"
         if [[ "$conclusion" == "critical" ]]; then
-          echo "::error::存在 $critical_count 条 Critical 结论"
+          if [[ "$baseline_active" == "1" ]]; then
+            echo "::error::存在 $new_critical_count 条新增 Critical 结论（基线对比；当前共 $critical_count 条）"
+          else
+            echo "::error::存在 $critical_count 条 Critical 结论"
+          fi
           if [[ "$RB_FAIL_ON" != "never" ]]; then
             exit 1
           fi

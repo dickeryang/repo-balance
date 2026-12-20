@@ -7,6 +7,7 @@
 //! 本模块不含业务逻辑：阈值换算、规则校验、漏洞库校验等口径都在 rb-core
 //! 或纯函数中（便于单测），命令层只做「取参数 → 调内核 → 回结果」。
 
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,11 +30,17 @@ use rb_core::rules::{self, CustomRule};
 /// 扫描历史文件名（存放于应用数据目录）。
 const HISTORY_FILE_NAME: &str = "scan-history.json";
 
-/// 离线漏洞库索引文件名（存放于应用数据目录；缺失即不做漏洞匹配）。
+/// 离线漏洞库索引文件名（存放于应用数据目录；用户导入覆盖内置基线）。
 const VULN_INDEX_FILE_NAME: &str = "vuln-index.jsonl";
+
+/// 随安装包分发的内置基线索引文件名（bundle resources，只读、不联网）。
+const BUILTIN_VULN_INDEX_FILE_NAME: &str = "vuln-index.jsonl.gz";
 
 /// WASM 插件存放目录（应用数据目录下的子目录）。
 const PLUGIN_DIR_NAME: &str = "plugins";
+
+/// 插件启停偏好文件名（应用数据目录；仅记录启停，不删除插件文件）。
+const PLUGIN_PREFS_FILE_NAME: &str = "plugin-preferences.json";
 
 /// 单个插件文件的体积上限：WASM 检查器应远小于此值；超限直接拒绝，
 /// 避免把超大模块读入内存后再交给 wasmparser 编译。
@@ -219,9 +226,11 @@ async fn launch_scan(
     // 元数据非法 / id 冲突）都快速失败，而不是让用户以为它已参与体检。
     // 装配会编译 / 校验 WASM 模块，放入 spawn_blocking 避免占死 tokio worker。
     let plugin_dir = plugins_dir(&app)?;
+    let prefs_path = plugin_prefs_path(&plugin_dir);
+    let disabled = load_disabled_plugins(&prefs_path);
     let cfg_for_registry = cfg.clone();
     let registry = tauri::async_runtime::spawn_blocking(move || {
-        build_registry(&plugin_dir, &cfg_for_registry, compiled_rules)
+        build_registry(&plugin_dir, &cfg_for_registry, compiled_rules, &disabled)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -323,12 +332,14 @@ async fn launch_scan(
 /// 装配本次扫描的检查器注册表。
 ///
 /// 内置检查器按前端启用列表注册（空列表 = 全部启用）；自定义规则由
-/// 「是否有规则」驱动；WASM 插件只要存在于插件目录就参与——插件无法加载时
-/// 直接返回错误，扫描不会带着「看起来启用了、实际没跑」的状态开始。
+/// 「是否有规则」驱动；WASM 插件只要存在于插件目录且未被用户停用就参与——
+/// 启用中的插件无法加载时直接返回错误，扫描不会带着「看起来启用了、实际没跑」
+/// 的状态开始；停用的插件不加载、不校验、不注册，也不计入维度覆盖度。
 fn build_registry(
     plugins_dir: &Path,
     cfg: &crate::dto::ScanConfigDto,
     compiled_rules: Vec<rules::CompiledRule>,
+    disabled_plugins: &BTreeSet<String>,
 ) -> Result<rb_core::checker::CheckerRegistry, String> {
     use rb_core::checker::{
         BigFilesChecker, CheckerRegistry, CommitHabitsChecker, ConflictMarkersChecker,
@@ -376,8 +387,11 @@ fn build_registry(
             .map_err(|e| e.to_string())?;
     }
 
-    // WASM 插件：目录内的文件都是用户显式导入的，任何加载失败都快速失败。
+    // WASM 插件：启用中的插件任何加载失败都快速失败；停用的跳过加载与校验。
     for file in plugin_files(plugins_dir)? {
+        if disabled_plugins.contains(&plugin_label(&file)) {
+            continue;
+        }
         let plugin = load_plugin_file(&file)?;
         registry
             .register(Box::new(PluginChecker::new(plugin)))
@@ -396,6 +410,111 @@ fn plugins_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
         .join(PLUGIN_DIR_NAME);
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建插件目录失败: {e}"))?;
     Ok(dir)
+}
+
+/// 插件偏好文件路径：与 `plugins/` 同级的应用数据目录文件。
+fn plugin_prefs_path(plugin_dir: &Path) -> PathBuf {
+    plugin_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join(PLUGIN_PREFS_FILE_NAME)
+}
+
+/// 读取停用插件集合（文件缺失返回空集合；损坏时告警并按全部启用处理，不阻断扫描）。
+fn load_disabled_plugins(prefs_path: &Path) -> BTreeSet<String> {
+    let text = match std::fs::read_to_string(prefs_path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BTreeSet::new(),
+        Err(e) => {
+            eprintln!("警告: 读取插件偏好失败，按全部启用处理: {e}");
+            return BTreeSet::new();
+        }
+    };
+    match serde_json::from_str::<PluginPreferences>(&text) {
+        Ok(prefs) => prefs
+            .disabled
+            .into_iter()
+            .filter(|name| valid_plugin_file_name(name))
+            .collect(),
+        Err(e) => {
+            eprintln!("警告: 解析插件偏好失败，按全部启用处理: {e}");
+            BTreeSet::new()
+        }
+    }
+}
+
+/// 原子写入停用插件偏好（同目录唯一临时文件 + rename）。
+fn save_disabled_plugins(prefs_path: &Path, disabled: &BTreeSet<String>) -> Result<(), String> {
+    use std::io::Write;
+    let prefs = PluginPreferences {
+        disabled: disabled.clone(),
+    };
+    let json =
+        serde_json::to_string_pretty(&prefs).map_err(|e| format!("序列化插件偏好失败: {e}"))?;
+    let dir = prefs_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建应用数据目录失败: {e}"))?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".plugin-prefs-")
+        .suffix(".tmp")
+        .tempfile_in(dir)
+        .map_err(|e| format!("写入插件偏好失败: {e}"))?;
+    tmp.write_all(json.as_bytes())
+        .map_err(|e| format!("写入插件偏好失败: {e}"))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("写入插件偏好失败: {e}"))?;
+    match tmp.persist(prefs_path) {
+        Ok(_) => Ok(()),
+        Err(persist_err) => {
+            // Windows 不允许 rename 覆盖已存在文件：显式替换后重试。
+            if prefs_path.exists() {
+                std::fs::remove_file(prefs_path).map_err(|e| format!("替换插件偏好失败: {e}"))?;
+                persist_err
+                    .file
+                    .persist(prefs_path)
+                    .map(|_| ())
+                    .map_err(|e| format!("保存插件偏好失败: {}", e.error))
+            } else {
+                Err(format!("保存插件偏好失败: {}", persist_err.error))
+            }
+        }
+    }
+}
+
+/// 插件偏好文件结构（仅记录停用文件名；启用即从集合移除）。
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct PluginPreferences {
+    #[serde(default)]
+    disabled: BTreeSet<String>,
+}
+
+/// 设置单个插件启用 / 停用（同步、可单测）：校验文件名 → 确认插件存在 → 更新偏好。
+fn set_plugin_enabled_in(
+    plugins_dir: &Path,
+    prefs_path: &Path,
+    file_name: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    if !valid_plugin_file_name(file_name) {
+        return Err("非法的插件文件名".to_owned());
+    }
+    let exists = plugin_files(plugins_dir)?
+        .iter()
+        .any(|path| plugin_label(path) == file_name);
+    if !exists {
+        return Err(format!("插件 {file_name} 不存在"));
+    }
+    let mut disabled = load_disabled_plugins(prefs_path);
+    if enabled {
+        disabled.remove(file_name);
+    } else {
+        disabled.insert(file_name.to_owned());
+    }
+    save_disabled_plugins(prefs_path, &disabled)
 }
 
 /// 插件展示用标签：只保留文件名，错误消息不回显本机绝对路径。
@@ -468,7 +587,7 @@ fn load_plugin_file(path: &Path) -> Result<WasmPlugin, String> {
 }
 
 /// 构造插件展示信息：加载失败同样返回条目，由设置页显示原因。
-fn plugin_info(path: &Path) -> PluginInfoDto {
+fn plugin_info(path: &Path, enabled: bool) -> PluginInfoDto {
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -492,6 +611,7 @@ fn plugin_info(path: &Path) -> PluginInfoDto {
                 file_name,
                 bytes,
                 error: None,
+                enabled,
             }
         }
         Err(error) => PluginInfoDto {
@@ -503,6 +623,7 @@ fn plugin_info(path: &Path) -> PluginInfoDto {
             file_name,
             bytes,
             error: Some(error),
+            enabled,
         },
     }
 }
@@ -511,10 +632,17 @@ fn plugin_info(path: &Path) -> PluginInfoDto {
 #[tauri::command]
 pub async fn list_plugins(app: tauri::AppHandle) -> Result<Vec<PluginInfoDto>, String> {
     let dir = plugins_dir(&app)?;
+    let disabled = load_disabled_plugins(&plugin_prefs_path(&dir));
     // 逐个编译 / 校验 WASM 可能耗时，放到阻塞线程池避免卡住 tokio worker。
     tauri::async_runtime::spawn_blocking(move || -> Result<Vec<PluginInfoDto>, String> {
         let files = plugin_files(&dir)?;
-        Ok(files.iter().map(|path| plugin_info(path)).collect())
+        Ok(files
+            .iter()
+            .map(|path| {
+                let enabled = !disabled.contains(&plugin_label(path));
+                plugin_info(path, enabled)
+            })
+            .collect())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -573,7 +701,9 @@ fn import_plugin_file(source: &Path, dir: &Path) -> Result<PluginInfoDto, String
     let id = plugin.manifest().id.clone();
     let target = dir.join(format!("{id}.wasm"));
     write_plugin_atomic(dir, &target, &bytes)?;
-    Ok(plugin_info(&target))
+    let disabled = load_disabled_plugins(&plugin_prefs_path(dir));
+    let enabled = !disabled.contains(&format!("{id}.wasm"));
+    Ok(plugin_info(&target, enabled))
 }
 
 /// 原子写入插件文件：目录内唯一临时文件 + rename，避免半截 WASM 落盘，
@@ -608,21 +738,52 @@ fn write_plugin_atomic(dir: &Path, target: &Path, bytes: &[u8]) -> Result<(), St
     }
 }
 
-/// 移除已导入的插件（按插件目录内的文件名定位）。
+/// 移除已导入的插件（按插件目录内的文件名定位），并清理其启停偏好。
 #[tauri::command]
 pub async fn remove_plugin(app: tauri::AppHandle, file_name: String) -> Result<(), String> {
     if !valid_plugin_file_name(&file_name) {
         return Err("非法的插件文件名".to_owned());
     }
     let dir = plugins_dir(&app)?;
-    let target = dir.join(&file_name);
+    let prefs_path = plugin_prefs_path(&dir);
+    remove_plugin_in(&dir, &prefs_path, &file_name)
+}
+
+/// 移除插件文件并清理偏好（同步、可单测）。
+fn remove_plugin_in(plugins_dir: &Path, prefs_path: &Path, file_name: &str) -> Result<(), String> {
+    let target = plugins_dir.join(file_name);
     match std::fs::remove_file(&target) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            let mut disabled = load_disabled_plugins(prefs_path);
+            if disabled.remove(file_name) {
+                save_disabled_plugins(prefs_path, &disabled)?;
+            }
+            Ok(())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             Err(format!("插件 {file_name} 不存在"))
         }
         Err(e) => Err(format!("移除插件失败: {e}")),
     }
+}
+
+/// 启用 / 停用单个插件（本机偏好，不删除插件文件）。
+#[tauri::command]
+pub async fn set_plugin_enabled(
+    app: tauri::AppHandle,
+    file_name: String,
+    enabled: bool,
+) -> Result<(), String> {
+    if !valid_plugin_file_name(&file_name) {
+        return Err("非法的插件文件名".to_owned());
+    }
+    let dir = plugins_dir(&app)?;
+    let prefs_path = plugin_prefs_path(&dir);
+    tauri::async_runtime::spawn_blocking(move || {
+        set_plugin_enabled_in(&dir, &prefs_path, &file_name, enabled)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 插件文件名校验：只接受单个路径段 + `.wasm` 扩展名。
@@ -636,57 +797,148 @@ fn valid_plugin_file_name(file_name: &str) -> bool {
         && !file_name.starts_with('.')
 }
 
-/// 载入离线漏洞库索引（应用数据目录下 `vuln-index.jsonl`）。
+/// 应用数据目录下的用户导入索引路径（若可定位）。
+fn user_vuln_index_path(app: &tauri::AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_data_dir()
+        .ok()
+        .map(|dir| dir.join(VULN_INDEX_FILE_NAME))
+}
+
+/// 随包内置基线索引候选路径（同时兼容资源映射到根与保留 `resources/` 子目录两种布局）。
+fn builtin_vuln_index_candidates(app: &tauri::AppHandle) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        paths.push(resource_dir.join(BUILTIN_VULN_INDEX_FILE_NAME));
+        paths.push(
+            resource_dir
+                .join("resources")
+                .join(BUILTIN_VULN_INDEX_FILE_NAME),
+        );
+    }
+    paths
+}
+
+/// 读取并解析单个索引文件（支持明文 JSONL 与 gzip）。
+fn load_vuln_index_file(path: &Path) -> Result<VulnIndex, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("读取失败: {e}"))?;
+    rb_core::vuln::load_index_bytes(&bytes).map_err(|e| e.to_string())
+}
+
+/// 按优先级载入漏洞库：用户导入（应用数据目录）> 内置基线（bundle resources）。
+///
+/// 缺失 / 损坏一律告警并退回仅结构检查（可选增强不应让扫描失败）；
+/// 用户导入损坏时继续尝试内置基线。纯路径集合参数便于单测。
+fn load_vuln_index_from_paths(
+    user_path: Option<&Path>,
+    builtin_paths: &[PathBuf],
+) -> Option<Arc<VulnIndex>> {
+    let mut found_any = false;
+    if let Some(path) = user_path {
+        if path.is_file() {
+            found_any = true;
+            match load_vuln_index_file(path) {
+                Ok(index) => {
+                    eprintln!("已载入漏洞库（用户导入）: {} 条公告", index.len());
+                    return Some(Arc::new(index));
+                }
+                Err(e) => {
+                    eprintln!("警告: 用户导入的漏洞库不可用，尝试内置基线: {e}");
+                }
+            }
+        }
+    }
+    for path in builtin_paths {
+        if !path.is_file() {
+            continue;
+        }
+        found_any = true;
+        match load_vuln_index_file(path) {
+            Ok(index) => {
+                eprintln!("已载入漏洞库（内置基线）: {} 条公告", index.len());
+                return Some(Arc::new(index));
+            }
+            Err(e) => {
+                eprintln!("警告: 内置漏洞库基线不可用，跳过漏洞匹配: {e}");
+            }
+        }
+    }
+    if !found_any {
+        eprintln!("警告: 未找到漏洞库索引（内置基线缺失），依赖维度仅做结构检查");
+    }
+    None
+}
+
+/// 载入离线漏洞库索引（用户导入覆盖 > 随包内置基线）。
 ///
 /// 缺失 / 损坏 / 读取失败一律返回 `None`：漏洞检测是**可选增强**，
 /// 不应让扫描失败——未接入时依赖维度照常做结构检查。
 pub(crate) fn load_vuln_index(app: &tauri::AppHandle) -> Option<std::sync::Arc<VulnIndex>> {
-    let dir = app.path().app_data_dir().ok()?;
-    let path = dir.join(VULN_INDEX_FILE_NAME);
-    let text = std::fs::read_to_string(&path).ok()?;
-    match rb_core::vuln::load_index(&text) {
-        Ok(index) => {
-            let count = index.len();
-            // 载入失败不阻断扫描，但要留下可诊断的痕迹。
-            if count == 0 {
-                eprintln!("警告: 漏洞库 {VULN_INDEX_FILE_NAME} 为空，跳过漏洞匹配");
-                return None;
-            }
-            eprintln!("已载入漏洞库: {count} 条公告");
-            Some(std::sync::Arc::new(index))
-        }
-        Err(e) => {
-            eprintln!("警告: 漏洞库解析失败，跳过漏洞匹配: {e}");
-            None
-        }
-    }
+    let user = user_vuln_index_path(app);
+    let builtin = builtin_vuln_index_candidates(app);
+    load_vuln_index_from_paths(user.as_deref(), &builtin)
 }
 
-/// 校验漏洞库索引文本并返回条目数。
+/// 校验漏洞库索引字节（支持 gzip / 明文）并返回 `(条目数, 解码后的 JSONL 文本)`。
 ///
 /// 导入前**先验后写**：空库（无任何有效条目）一律拒绝落盘，避免空索引覆盖
 /// 既有可用库（那样依赖维度会从「能查漏洞」静默退化为「不查」）；个别坏行
 /// 跳过（与 `load_index` 宽容语义一致，好行保留即部分可用）。
 /// 单独抽函数以便单测——对话框部分依赖运行时，无法在测试中驱动。
-fn validate_vuln_index(text: &str) -> std::result::Result<usize, String> {
-    let index = rb_core::vuln::load_index(text).map_err(|e| format!("漏洞库索引解析失败: {e}"))?;
+fn validate_vuln_index(bytes: &[u8]) -> std::result::Result<(usize, String), String> {
+    let text =
+        rb_core::vuln::decode_index_bytes(bytes).map_err(|e| format!("漏洞库索引解析失败: {e}"))?;
+    let index = rb_core::vuln::load_index(&text).map_err(|e| format!("漏洞库索引解析失败: {e}"))?;
     let count = index.len();
     if count == 0 {
         return Err("漏洞库索引为空（0 条公告），未写入".to_owned());
     }
-    Ok(count)
+    Ok((count, text))
 }
 
-/// 导入离线漏洞库索引：文件对话框选 JSONL → 校验 → 写入应用数据目录。
+/// 原子写入用户导入的漏洞库文本（同目录唯一临时文件 + rename）。
+fn write_vuln_index_atomic(dir: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let target = dir.join(VULN_INDEX_FILE_NAME);
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".vuln-index-")
+        .suffix(".tmp")
+        .tempfile_in(dir)
+        .map_err(|e| format!("写入漏洞库失败: {e}"))?;
+    tmp.write_all(text.as_bytes())
+        .map_err(|e| format!("写入漏洞库失败: {e}"))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("写入漏洞库失败: {e}"))?;
+    match tmp.persist(&target) {
+        Ok(_) => Ok(()),
+        Err(persist_err) => {
+            // Windows 不允许 rename 覆盖已存在文件：显式替换后重试。
+            if target.exists() {
+                std::fs::remove_file(&target).map_err(|e| format!("替换旧漏洞库失败: {e}"))?;
+                persist_err
+                    .file
+                    .persist(&target)
+                    .map(|_| ())
+                    .map_err(|e| format!("保存漏洞库失败: {}", e.error))
+            } else {
+                Err(format!("保存漏洞库失败: {}", persist_err.error))
+            }
+        }
+    }
+}
+
+/// 导入离线漏洞库索引：文件对话框选 JSONL / .jsonl.gz → 校验 → 原子写入应用数据目录。
 ///
-/// **纯离线**：不做任何网络请求（与「默认零网络」定位一致）；用户取消返回
-/// `Ok(None)`，导入成功返回公告条数。
+/// **纯离线**：不做任何网络请求（与「默认零网络」定位一致）；压缩输入会先解压
+/// 再验证，落盘统一存为明文 `vuln-index.jsonl`（下次扫描无需重复解压）。
+/// 用户取消返回 `Ok(None)`，导入成功返回公告条数。
 #[tauri::command]
 pub async fn import_vuln_index(app: tauri::AppHandle) -> Result<Option<usize>, String> {
     let (tx, rx) = oneshot::channel();
     app.dialog()
         .file()
-        .add_filter("JSONL", &["jsonl"])
+        .add_filter("JSONL / gzip", &["jsonl", "gz"])
         .pick_file(move |path| {
             let _ = tx.send(path);
         });
@@ -700,56 +952,157 @@ pub async fn import_vuln_index(app: tauri::AppHandle) -> Result<Option<usize>, S
         .ok_or_else(|| "无效的索引文件路径".to_owned())?
         .to_path_buf();
 
-    let text = std::fs::read_to_string(&file_path).map_err(|e| format!("读取文件失败: {e}"))?;
-    let count = validate_vuln_index(&text)?;
-
     let dir = app
         .path()
         .app_data_dir()
         .map_err(|e| format!("无法定位应用数据目录: {e}"))?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建应用数据目录失败: {e}"))?;
-    // 原子写（临时文件 + rename）：写入中途崩溃 / 断电 / 磁盘满不留半截
-    // JSONL——半截文件会让扫描时漏洞匹配静默失效，与状态页「已载入」脱节
-    // （与 save_scan_history 同一口径）。
-    let target = dir.join(VULN_INDEX_FILE_NAME);
-    let tmp = dir.join(format!("{VULN_INDEX_FILE_NAME}.tmp"));
-    std::fs::write(&tmp, &text).map_err(|e| format!("写入漏洞库失败: {e}"))?;
-    std::fs::rename(&tmp, &target).map_err(|e| format!("保存漏洞库失败: {e}"))?;
-    Ok(Some(count))
+
+    tauri::async_runtime::spawn_blocking(move || -> Result<usize, String> {
+        let bytes = std::fs::read(&file_path).map_err(|e| format!("读取文件失败: {e}"))?;
+        let (count, text) = validate_vuln_index(&bytes)?;
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建应用数据目录失败: {e}"))?;
+        write_vuln_index_atomic(&dir, &text)?;
+        Ok(count)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map(Some)
 }
 
-/// 查询离线漏洞库状态：不存在 / 目录不可用时返回 `None`。
+/// 单个索引文件的状态信息（条目数近似统计，不整体反序列化）。
+struct VulnIndexFileInfo {
+    entries: usize,
+    version: String,
+    updated_at: Option<u64>,
+    bytes: u64,
+}
+
+/// 把 `YYYY-MM-DD`（UTC）或 Unix 秒字符串解析为 Unix 时间戳。
+fn parse_updated_timestamp(raw: &str) -> Option<u64> {
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(secs);
+    }
+    let mut parts = raw.split('-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: u32 = parts.next()?.parse().ok()?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    u64::try_from(days).ok().map(|d| d * 86_400)
+}
+
+/// 公历日期 → 自 1970-01-01 起的天数（Howard Hinnant 算法）。
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let mp = ((month as i64) + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// 检查单个索引文件：gzip 自动解压 + 统计非空非注释行 + 解析头部元数据。
+fn inspect_vuln_index_file(path: &Path) -> Result<VulnIndexFileInfo, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("读取漏洞库失败: {e}"))?;
+    let meta = std::fs::metadata(path).map_err(|e| format!("读取漏洞库失败: {e}"))?;
+    let text = rb_core::vuln::decode_index_bytes(&bytes)
+        .map_err(|e| format!("漏洞库索引解析失败: {e}"))?;
+    let mut entries = 0usize;
+    let mut has_valid_entry = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        entries += 1;
+        if !has_valid_entry && serde_json::from_str::<rb_core::model::vuln::Advisory>(line).is_ok()
+        {
+            has_valid_entry = true;
+        }
+    }
+    if entries == 0 {
+        return Err("漏洞库索引为空（0 条公告）".to_owned());
+    }
+    if !has_valid_entry {
+        return Err("漏洞库索引解析失败: 无有效条目".to_owned());
+    }
+    let header = rb_core::vuln::parse_index_metadata(&text);
+    let updated_at = header
+        .updated
+        .as_deref()
+        .and_then(parse_updated_timestamp)
+        .or_else(|| {
+            meta.modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+        });
+    Ok(VulnIndexFileInfo {
+        entries,
+        version: header.version.unwrap_or_default(),
+        updated_at,
+        bytes: meta.len(),
+    })
+}
+
+/// 查询索引状态（纯路径集合，便于单测）：用户导入 > 内置基线，均不可用返回 `None`。
 ///
 /// 条目数按「非空非注释行」近似统计（不整体反序列化——状态展示不值得为此
 /// 解析全库）；`load_index` 会跳过解析失败的行，故坏行存在时该数字略大于
 /// 实际可用条数。真实可用性由扫描时的载入逻辑判断。
+fn inspect_vuln_index_sources(
+    user_path: Option<&Path>,
+    builtin_paths: &[PathBuf],
+) -> Option<VulnIndexInfoDto> {
+    if let Some(path) = user_path {
+        if path.is_file() {
+            match inspect_vuln_index_file(path) {
+                Ok(info) => {
+                    return Some(VulnIndexInfoDto {
+                        entries: info.entries,
+                        updated_at: info.updated_at,
+                        bytes: info.bytes,
+                        source: "user".to_owned(),
+                        version: info.version,
+                    });
+                }
+                Err(e) => eprintln!("警告: 用户导入的漏洞库不可用，尝试内置基线: {e}"),
+            }
+        }
+    }
+    for path in builtin_paths {
+        if !path.is_file() {
+            continue;
+        }
+        match inspect_vuln_index_file(path) {
+            Ok(info) => {
+                return Some(VulnIndexInfoDto {
+                    entries: info.entries,
+                    updated_at: info.updated_at,
+                    bytes: info.bytes,
+                    source: "builtin".to_owned(),
+                    version: info.version,
+                });
+            }
+            Err(e) => eprintln!("警告: 内置漏洞库基线不可用（{}）: {e}", path.display()),
+        }
+    }
+    None
+}
+
+/// 查询离线漏洞库状态：用户导入 > 内置基线；均不可用时返回 `None`。
 #[tauri::command]
 pub async fn vuln_index_info(app: tauri::AppHandle) -> Result<Option<VulnIndexInfoDto>, String> {
-    let Ok(dir) = app.path().app_data_dir() else {
-        return Ok(None);
-    };
-    let path = dir.join(VULN_INDEX_FILE_NAME);
-    let Ok(meta) = std::fs::metadata(&path) else {
-        return Ok(None);
-    };
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("读取漏洞库失败: {e}"))?;
-    let entries = text
-        .lines()
-        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
-        .count();
-    if entries == 0 {
-        return Ok(None);
-    }
-    let updated_at = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs());
-    Ok(Some(VulnIndexInfoDto {
-        entries,
-        updated_at,
-        bytes: meta.len(),
-    }))
+    let user = user_vuln_index_path(&app);
+    let builtin = builtin_vuln_index_candidates(&app);
+    tauri::async_runtime::spawn_blocking(move || {
+        inspect_vuln_index_sources(user.as_deref(), &builtin)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// 读取仓库根的 `.repobalance-ignore`；文件不存在返回 `Ok(None)`（仓库尚未配置忽略规则）。
@@ -1564,9 +1917,11 @@ footer {{ color:#8b95ab; font-size:12px; text-align:center; margin-top:32px; }}
 #[allow(non_snake_case)]
 mod tests {
     use super::{
-        custom_rules_json, import_plugin_file, plugin_files, plugin_info, scope_note_of,
+        build_registry, custom_rules_json, import_plugin_file, inspect_vuln_index_sources,
+        load_disabled_plugins, load_vuln_index_from_paths, parse_updated_timestamp, plugin_files,
+        plugin_info, plugin_prefs_path, remove_plugin_in, scope_note_of, set_plugin_enabled_in,
         summarize_ignore, valid_plugin_file_name, validate_history_json, validate_vuln_index,
-        IGNORE_SAMPLE_LIMIT, MAX_PLUGIN_BYTES,
+        write_vuln_index_atomic, IGNORE_SAMPLE_LIMIT, MAX_PLUGIN_BYTES,
     };
     use crate::dto::{CustomRuleDto, ScanConfigDto};
     use rb_core::model::finding::{Category, Severity};
@@ -1772,25 +2127,25 @@ mod tests {
             r#"{"id":"RUSTSEC-1","eco":"cargo","pkg":"serde","ranges":[{"introduced":"1.0.0","fixed":"1.0.100"}]}"#,
             "\n"
         );
-        assert_eq!(validate_vuln_index(text).unwrap(), 2);
+        assert_eq!(validate_vuln_index(text.as_bytes()).unwrap().0, 2);
     }
 
     /// 漏洞库校验：空库被拒绝（不覆盖既有可用索引）；坏行跳过（与
     /// load_index 的宽容语义一致），好行保留、全坏才拒绝。
     #[test]
     fn 漏洞库校验_空库被拒绝_坏行跳过() {
-        assert!(validate_vuln_index("").unwrap_err().contains("为空"));
-        assert!(validate_vuln_index("# only comment\n")
+        assert!(validate_vuln_index(b"").unwrap_err().contains("为空"));
+        assert!(validate_vuln_index(b"# only comment\n")
             .unwrap_err()
             .contains("为空"));
-        let err = validate_vuln_index("not-json\n").unwrap_err();
+        let err = validate_vuln_index(b"not-json\n").unwrap_err();
         assert!(err.contains("无有效条目"), "{err}");
         // 1 好行 + 1 坏行：好行保留（返回有效条目数 1）
         let text = concat!(
             r#"{"id":"GHSA-1","eco":"npm","pkg":"lodash","ranges":[{"introduced":"0","fixed":"4.17.21"}]}"#,
             "\nnot-json\n"
         );
-        assert_eq!(validate_vuln_index(text).unwrap(), 1);
+        assert_eq!(validate_vuln_index(text.as_bytes()).unwrap().0, 1);
     }
 
     /// 未限流（全部为空）不产出范围说明。
@@ -1864,6 +2219,7 @@ mod tests {
     #[test]
     fn 导出_markdown携带范围说明() {
         let mut report = crate::dto::ScanReportDto::from(rb_core::model::report::ScanReport {
+            schema_version: rb_core::model::report::REPORT_SCHEMA_VERSION.into(),
             repo_path: "/tmp/demo".into(),
             findings: Vec::new(),
             scores: rb_core::model::report::Scores {
@@ -1897,6 +2253,7 @@ mod tests {
     fn 导出_markdown补总分取消标记并转义注入() {
         use rb_core::model::finding::{Category, Severity};
         let report = crate::dto::ScanReportDto::from(rb_core::model::report::ScanReport {
+            schema_version: rb_core::model::report::REPORT_SCHEMA_VERSION.into(),
             repo_path: "/tmp/a*b_[x]\n#heading".into(),
             findings: vec![rb_core::model::finding::Finding {
                 id: "rule`id".into(),
@@ -1941,6 +2298,7 @@ mod tests {
     fn 导出_md与html_如实标注内容跳过() {
         use crate::dto::ContentSkipStatsDto;
         let mut report = crate::dto::ScanReportDto::from(rb_core::model::report::ScanReport {
+            schema_version: rb_core::model::report::REPORT_SCHEMA_VERSION.into(),
             repo_path: "/tmp/demo".into(),
             findings: Vec::new(),
             scores: rb_core::model::report::Scores {
@@ -1977,6 +2335,7 @@ mod tests {
     #[test]
     fn 导出_html_总分na与四舍五入口径() {
         let all_na = crate::dto::ScanReportDto::from(rb_core::model::report::ScanReport {
+            schema_version: rb_core::model::report::REPORT_SCHEMA_VERSION.into(),
             repo_path: "/tmp/demo".into(),
             findings: Vec::new(),
             scores: rb_core::model::report::Scores {
@@ -1998,6 +2357,7 @@ mod tests {
 
         // (90 + 61) / 2 = 75.5 → 四舍五入 76（整数截断实现会得 75）
         let half = crate::dto::ScanReportDto::from(rb_core::model::report::ScanReport {
+            schema_version: rb_core::model::report::REPORT_SCHEMA_VERSION.into(),
             repo_path: "/tmp/demo".into(),
             findings: Vec::new(),
             scores: rb_core::model::report::Scores {
@@ -2022,6 +2382,7 @@ mod tests {
     #[test]
     fn 导出_html携带范围说明() {
         let mut report = crate::dto::ScanReportDto::from(rb_core::model::report::ScanReport {
+            schema_version: rb_core::model::report::REPORT_SCHEMA_VERSION.into(),
             repo_path: "/tmp/demo".into(),
             findings: Vec::new(),
             scores: rb_core::model::report::Scores {
@@ -2051,6 +2412,7 @@ mod tests {
     #[test]
     fn 导出_远程_url仓库_路径以url呈现且转义正确() {
         let report = crate::dto::ScanReportDto::from(rb_core::model::report::ScanReport {
+            schema_version: rb_core::model::report::REPORT_SCHEMA_VERSION.into(),
             repo_path: "https://example.com/dickeryang/repo.git?token=abc&ref=main".into(),
             findings: Vec::new(),
             scores: rb_core::model::report::Scores {
@@ -2148,7 +2510,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("broken.wasm");
         std::fs::write(&path, b"not a wasm module").unwrap();
-        let info = plugin_info(&path);
+        let info = plugin_info(&path, true);
         assert_eq!(info.id, "broken");
         assert_eq!(info.name, "broken");
         assert_eq!(info.file_name, "broken.wasm");
@@ -2162,7 +2524,7 @@ mod tests {
         let path = dir.path().join("huge.wasm");
         let file = std::fs::File::create(&path).unwrap();
         file.set_len(MAX_PLUGIN_BYTES + 1).unwrap();
-        let info = plugin_info(&path);
+        let info = plugin_info(&path, true);
         let error = info.error.unwrap_or_default();
         assert!(error.contains("超过上限"), "{error}");
     }
@@ -2190,7 +2552,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("broken.wasm");
         std::fs::write(&path, b"not a wasm module").unwrap();
-        let error = plugin_info(&path).error.unwrap_or_default();
+        let error = plugin_info(&path, true).error.unwrap_or_default();
         assert!(!error.is_empty());
         let dir_text = dir.path().to_string_lossy();
         assert!(!error.contains(dir_text.as_ref()), "{error}");
@@ -2206,7 +2568,7 @@ mod tests {
             std::fs::write(&real, valid_plugin_wasm("linked-plugin")).unwrap();
             let link = dir.path().join("link.wasm");
             std::os::unix::fs::symlink(&real, &link).unwrap();
-            let info = plugin_info(&link);
+            let info = plugin_info(&link, true);
             let error = info.error.unwrap_or_default();
             assert!(error.contains("不是普通文件"), "{error}");
         }
@@ -2283,5 +2645,231 @@ mod tests {
         ] {
             assert!(!valid_plugin_file_name(invalid), "{invalid} 应被拒绝");
         }
+    }
+
+    /// 插件启停偏好：持久化到同目录偏好文件、不删除插件文件；非法 / 不存在的文件名被拒绝。
+    #[test]
+    fn 插件启停_偏好持久化且非法文件名被拒绝() {
+        let root = tempfile::tempdir().unwrap();
+        let plugins = root.path().join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::write(plugins.join("demo.wasm"), valid_plugin_wasm("demo")).unwrap();
+        let prefs = plugin_prefs_path(&plugins);
+        assert_eq!(prefs, root.path().join("plugin-preferences.json"));
+
+        set_plugin_enabled_in(&plugins, &prefs, "demo.wasm", false).unwrap();
+        assert!(plugins.join("demo.wasm").is_file(), "停用不得删除插件文件");
+        let disabled = load_disabled_plugins(&prefs);
+        assert!(disabled.contains("demo.wasm"));
+        assert!(!plugin_info(&plugins.join("demo.wasm"), false).enabled);
+
+        // 重新读取偏好文件（模拟重启）仍然是停用状态。
+        let reloaded = load_disabled_plugins(&prefs);
+        assert!(reloaded.contains("demo.wasm"));
+        let text = std::fs::read_to_string(&prefs).unwrap();
+        assert!(text.contains("demo.wasm"), "{text}");
+        let entries: Vec<String> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            entries.iter().all(|n| !n.ends_with(".tmp")),
+            "不应残留临时文件: {entries:?}"
+        );
+
+        // 重新启用：从停用集合移除（偏好文件保留空集合）。
+        set_plugin_enabled_in(&plugins, &prefs, "demo.wasm", true).unwrap();
+        assert!(load_disabled_plugins(&prefs).is_empty());
+
+        // 非法文件名 / 不存在的插件被拒绝，偏好不变。
+        set_plugin_enabled_in(&plugins, &prefs, "demo.wasm", false).unwrap();
+        for bad in ["../demo.wasm", "a/b.wasm", ".hidden.wasm", "demo.txt", ""] {
+            let err = set_plugin_enabled_in(&plugins, &prefs, bad, true).unwrap_err();
+            assert!(err.contains("非法"), "{bad}: {err}");
+        }
+        let err = set_plugin_enabled_in(&plugins, &prefs, "missing.wasm", true).unwrap_err();
+        assert!(err.contains("不存在"), "{err}");
+        assert!(load_disabled_plugins(&prefs).contains("demo.wasm"));
+
+        // 移除插件时清理其偏好条目。
+        remove_plugin_in(&plugins, &prefs, "demo.wasm").unwrap();
+        assert!(!plugins.join("demo.wasm").exists());
+        assert!(load_disabled_plugins(&prefs).is_empty());
+    }
+
+    /// 停用插件不参与注册、不加载也不校验 WASM；启用中的损坏插件仍快速失败。
+    #[test]
+    fn 停用插件_不注册且跳过损坏校验() {
+        use std::collections::BTreeSet;
+        let root = tempfile::tempdir().unwrap();
+        let plugins = root.path().join("plugins");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::write(plugins.join("demo.wasm"), valid_plugin_wasm("demo")).unwrap();
+        std::fs::write(plugins.join("broken.wasm"), b"not a wasm module").unwrap();
+        let cfg = crate::dto::ScanConfigDto::default();
+
+        // 未停用：损坏插件让扫描前装配快速失败。
+        let err = build_registry(&plugins, &cfg, Vec::new(), &BTreeSet::new()).unwrap_err();
+        assert!(err.contains("broken.wasm"), "{err}");
+
+        // 停用损坏插件：不加载 / 校验它，其余插件照常注册。
+        let mut disabled = BTreeSet::new();
+        disabled.insert("broken.wasm".to_owned());
+        let registry = build_registry(&plugins, &cfg, Vec::new(), &disabled).unwrap();
+        let ids: Vec<&str> = registry.list().iter().map(|c| c.id()).collect();
+        assert!(ids.contains(&"plugin.demo"), "{ids:?}");
+        assert!(!ids.iter().any(|id| id.contains("broken")), "{ids:?}");
+
+        // 停用全部插件：注册表中不再有任何插件检查器（不计入维度覆盖度）。
+        disabled.insert("demo.wasm".to_owned());
+        let registry = build_registry(&plugins, &cfg, Vec::new(), &disabled).unwrap();
+        assert!(
+            !registry
+                .list()
+                .iter()
+                .any(|c| c.id().starts_with("plugin.")),
+            "停用后不应有插件检查器"
+        );
+    }
+
+    /// gzip 索引校验：解压后校验并返回解码文本（用于落盘明文）；损坏 gzip 被拒绝。
+    #[test]
+    fn 漏洞库校验_支持gzip并返回解码文本() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let text = concat!(
+            "# repobalance-vuln-index version=v0.6.0 updated=2026-12-20 ecosystems=npm\n",
+            r#"{"id":"GHSA-1","eco":"npm","pkg":"lodash","ranges":[{"introduced":"0","fixed":"4.17.21"}]}"#,
+            "\n"
+        );
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(text.as_bytes()).unwrap();
+        let gz = encoder.finish().unwrap();
+        let (count, decoded) = validate_vuln_index(&gz).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(decoded, text);
+
+        let err = validate_vuln_index(&[0x1f, 0x8b, 0x00, 0x01]).unwrap_err();
+        assert!(err.contains("解析失败"), "{err}");
+    }
+
+    /// 索引状态：用户导入优先于内置基线；四类信息（来源 / 版本 / 条目 / 更新时间）齐全；
+    /// 用户文件损坏回退内置基线；全部不可用返回 None。
+    #[test]
+    fn 漏洞库状态_用户优先内置回退并解析元数据() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let root = tempfile::tempdir().unwrap();
+        let user_path = root.path().join("vuln-index.jsonl");
+        let builtin_path = root.path().join("vuln-index.jsonl.gz");
+        let jsonl = concat!(
+            "# repobalance-vuln-index version=v0.6.0 updated=2026-12-20 ecosystems=npm\n",
+            r#"{"id":"GHSA-1","eco":"npm","pkg":"lodash","ranges":[{"introduced":"0","fixed":"4.17.21"}]}"#,
+            "\n",
+            r#"{"id":"GHSA-2","eco":"npm","pkg":"a","ranges":[{"introduced":"0","fixed":"1.0.0"}]}"#,
+            "\n"
+        );
+
+        // 只有内置基线（gzip）：source=builtin，元数据版本 / 更新时间来自头部注释。
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(jsonl.as_bytes()).unwrap();
+        let gz = encoder.finish().unwrap();
+        std::fs::write(&builtin_path, &gz).unwrap();
+        let info =
+            inspect_vuln_index_sources(Some(&user_path), std::slice::from_ref(&builtin_path))
+                .unwrap();
+        assert_eq!(info.source, "builtin");
+        assert_eq!(info.version, "v0.6.0");
+        assert_eq!(info.entries, 2);
+        assert_eq!(info.bytes, gz.len() as u64);
+        let expected = parse_updated_timestamp("2026-12-20").unwrap();
+        assert_eq!(info.updated_at, Some(expected));
+
+        // 用户导入明文覆盖：source=user，旧索引无需元数据（updatedAt 回退 mtime）。
+        std::fs::write(&user_path, r#"{"id":"GHSA-9","eco":"npm","pkg":"x"}"#).unwrap();
+        let info =
+            inspect_vuln_index_sources(Some(&user_path), std::slice::from_ref(&builtin_path))
+                .unwrap();
+        assert_eq!(info.source, "user");
+        assert_eq!(info.version, "");
+        assert_eq!(info.entries, 1);
+        assert!(info.updated_at.is_some());
+        assert_eq!(info.bytes, 37);
+
+        // 用户文件损坏：回退内置基线。
+        std::fs::write(&user_path, "{bad").unwrap();
+        let info =
+            inspect_vuln_index_sources(Some(&user_path), std::slice::from_ref(&builtin_path))
+                .unwrap();
+        assert_eq!(info.source, "builtin");
+
+        // 内置文件也损坏 / 缺失：返回 None。
+        std::fs::write(&builtin_path, b"garbage").unwrap();
+        assert!(inspect_vuln_index_sources(Some(&user_path), &[builtin_path]).is_none());
+        assert!(
+            inspect_vuln_index_sources(None, &[root.path().join("missing.jsonl.gz")]).is_none()
+        );
+
+        // 日期时间戳换算（UTC）。
+        assert_eq!(parse_updated_timestamp("1970-01-01"), Some(0));
+        assert_eq!(parse_updated_timestamp("1700000000"), Some(1_700_000_000));
+        assert_eq!(parse_updated_timestamp("not-a-date"), None);
+    }
+
+    /// 扫描载入优先级：用户导入有效时覆盖内置；损坏用户文件回退内置；均坏返回 None。
+    #[test]
+    fn 漏洞库载入_用户损坏回退内置且支持gz() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let root = tempfile::tempdir().unwrap();
+        let user_path = root.path().join("vuln-index.jsonl");
+        let builtin_path = root.path().join("vuln-index.jsonl.gz");
+        let a = r#"{"id":"GHSA-A","eco":"npm","pkg":"a"}"#;
+        let b = r#"{"id":"GHSA-B","eco":"npm","pkg":"b"}"#;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(a.as_bytes()).unwrap();
+        std::fs::write(&builtin_path, encoder.finish().unwrap()).unwrap();
+        std::fs::write(&user_path, b).unwrap();
+
+        let loaded =
+            load_vuln_index_from_paths(Some(&user_path), std::slice::from_ref(&builtin_path))
+                .unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded.entries()[0].id, "GHSA-B", "用户导入优先");
+
+        std::fs::write(&user_path, "not-json").unwrap();
+        let loaded =
+            load_vuln_index_from_paths(Some(&user_path), std::slice::from_ref(&builtin_path))
+                .unwrap();
+        assert_eq!(loaded.entries()[0].id, "GHSA-A", "用户损坏回退内置基线");
+
+        std::fs::remove_file(&builtin_path).unwrap();
+        assert!(load_vuln_index_from_paths(Some(&user_path), &[builtin_path]).is_none());
+    }
+
+    /// 漏洞库原子写：覆盖旧文件、不残留临时文件；目标为目录时报错且不破坏。
+    #[test]
+    fn 漏洞库导入原子写_覆盖旧文件且不残留临时文件() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("vuln-index.jsonl");
+        std::fs::write(&target, "old").unwrap();
+        write_vuln_index_atomic(root.path(), "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+        let entries: Vec<String> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["vuln-index.jsonl"], "不应残留临时文件");
+
+        // 目标名为目录：写入失败返回错误，目录保持原样。
+        let root2 = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root2.path().join("vuln-index.jsonl")).unwrap();
+        assert!(write_vuln_index_atomic(root2.path(), "x").is_err());
     }
 }

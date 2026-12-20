@@ -285,6 +285,14 @@ pub struct PluginInfoDto {
     pub bytes: u64,
     /// 加载 / 校验失败原因；`None` 表示可用。
     pub error: Option<String>,
+    /// 本机偏好：是否参与扫描（停用插件不加载、不校验、不计入维度覆盖度）。
+    #[serde(default = "default_plugin_enabled")]
+    pub enabled: bool,
+}
+
+/// 旧数据缺 `enabled` 时按启用兼容（插件默认参与扫描）。
+fn default_plugin_enabled() -> bool {
+    true
 }
 
 /// 离线漏洞库索引状态 DTO（camelCase）。
@@ -298,6 +306,12 @@ pub struct VulnIndexInfoDto {
     pub updated_at: Option<u64>,
     /// 索引文件体积（字节）。
     pub bytes: u64,
+    /// 索引来源：`user`（用户导入覆盖）或 `builtin`（随安装包内置基线）。
+    #[serde(default)]
+    pub source: String,
+    /// 索引头部元数据版本（旧索引 / 用户自建可缺省为空串）。
+    #[serde(default)]
+    pub version: String,
 }
 
 /// 忽略规则静态检查结论（直接复用 rb-core 类型，字段均为单词、无需重命名）。
@@ -337,10 +351,18 @@ pub const ALL_CHECKER_IDS: [&str; 6] = [
     "deps-health",
 ];
 
+/// 旧报告缺 `schemaVersion` 时的兼容缺省值（与 rb-core 同源）。
+fn default_report_schema_version() -> String {
+    rb_core::model::report::default_report_schema_version()
+}
+
 /// 完整扫描报告 DTO。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanReportDto {
+    /// 报告 JSON 结构版本（Report as Code）；旧报告缺字段时按当前版本兼容读取。
+    #[serde(default = "default_report_schema_version")]
+    pub schema_version: String,
     pub repo_path: String,
     pub findings: Vec<FindingDto>,
     pub scores: ScoresDto,
@@ -454,6 +476,7 @@ impl From<ScanReport> for ScanReportDto {
     fn from(r: ScanReport) -> Self {
         let radar_points = build_radar_points(&r.scores, &r.findings);
         Self {
+            schema_version: r.schema_version,
             repo_path: r.repo_path,
             findings: r.findings.into_iter().map(Into::into).collect(),
             scores: r.scores.into(),
@@ -497,6 +520,7 @@ mod tests {
     #[test]
     fn scan_report_dto_含_radar_points_与_cancelled() {
         let report = ScanReport {
+            schema_version: rb_core::model::report::REPORT_SCHEMA_VERSION.into(),
             repo_path: "/tmp/demo".into(),
             findings: vec![Finding {
                 id: "big-files.worktree:a.bin".into(),
@@ -544,6 +568,7 @@ mod tests {
         stats.add(ContentSkipReason::Oversized);
         stats.add(ContentSkipReason::BudgetExhausted);
         let report = ScanReport {
+            schema_version: rb_core::model::report::REPORT_SCHEMA_VERSION.into(),
             repo_path: "/tmp/demo".into(),
             findings: vec![],
             scores: Scores {
@@ -574,6 +599,7 @@ mod tests {
     #[test]
     fn scan_report_dto_未覆盖维度为None() {
         let report = ScanReport {
+            schema_version: rb_core::model::report::REPORT_SCHEMA_VERSION.into(),
             repo_path: "/tmp/demo".into(),
             findings: vec![],
             scores: Scores {

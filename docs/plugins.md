@@ -4,8 +4,8 @@
 同一套评分与报告口径，但运行在 **wasmi 解释器沙箱**中：不能导入任何宿主函数，
 因此无法访问文件系统、网络、环境变量或进程。
 
-> 这是 v0.5.0 之后新增的能力，ABI 目前为 **v1**。破坏性变更会提升 ABI 版本，
-> 宿主只接受版本完全相等的插件。
+> 这是 v0.5.0 之后新增的能力，ABI 目前为 **v1**（已冻结，v0.6.0 不引入 ABI v2）。
+> 破坏性变更会提升 ABI 版本，宿主只接受版本完全相等的插件。
 
 ---
 
@@ -13,7 +13,7 @@
 
 桌面端：设置页「检查器插件（WASM）」→「导入插件…」，选择 `.wasm` 文件。
 插件保存在本机应用数据目录的 `plugins/` 下，**不会写入被检查的仓库**；
-之后的扫描会自动加载插件目录内的全部 `.wasm`。
+之后的扫描会自动加载插件目录内已启用（未停用）的 `.wasm`。
 
 CLI：
 
@@ -31,6 +31,35 @@ rb scan ./demo-repo --plugin ./todo-scan.wasm --plugin ./license-check.wasm
 
 `rb scan --json` 输出中的 `pluginCount` 表示本次实际加载的插件数；人类可读输出
 会在仓库摘要后列出已启用的插件名称与 id。
+
+### 示例插件与构建校验
+
+仓库自带一个最小可运行的 Rust 示例插件 `examples/plugins/todo-scan/`（`#![no_std]`、
+零宿主导入、不依赖插件 SDK）：读取输入中的工作区文件内容，扫描遗留 `TODO` / `FIXME`
+标记，每仓最多产出 6 条 `Warning` 结论（完整路径清单在 `evidence` 中截断展示）。
+
+```bash
+# 构建示例 WASM → target/example-plugins/todo-scan.wasm，并自动执行 rb plugin 校验
+bash scripts/build-example-plugin.sh
+
+# 在演示仓库上运行
+cargo run -q -p rb-core --bin rb scan ./demo-repo \
+  --plugin ./target/example-plugins/todo-scan.wasm
+```
+
+脚本会先检查本机是否已安装 `wasm32-unknown-unknown` 目标（缺失时给出
+`rustup target add wasm32-unknown-unknown` 提示），构建产物不入库；CI 质量门禁
+（`.github/workflows/ci.yml`）会执行同一脚本，把示例插件构建与 ABI 校验作为回归。
+
+### 桌面端启用 / 停用
+
+- 设置页插件列表每项带启用开关；停用插件**不参与扫描、不参与维度覆盖度**，
+  但仍保留在应用数据目录，随时可重新启用（不删除文件、不需要重新导入）；
+- 启停偏好保存在应用数据目录的 `plugin-preferences.json`（仅存停用的插件文件名，
+  原子写；文件缺失或损坏按全部启用降级并给出告警）；
+- 停用的插件**不加载、不校验**：即使其 `.wasm` 文件随后损坏也不会阻塞扫描；
+- 移除插件会同时清理其停用偏好；重新导入同名停用插件保持停用状态，需手动启用；
+- CLI 行为不变：只有显式 `--plugin FILE` 才会加载插件，没有全局启停偏好。
 
 ---
 
@@ -266,7 +295,8 @@ pub extern "C" fn rb_check(ptr: i32, len: i32) -> i64 {
 ## 隐私与供应链
 
 - 插件在本机执行，宿主导入为零；不会联网，也不会把仓库内容发送到任何地方。
-- 插件文件只存在于应用数据目录（桌面端）或用户显式指定的路径（CLI）。
+- 插件文件与启停偏好（`plugin-preferences.json`）只存在于应用数据目录（桌面端）
+  或用户显式指定的路径（CLI），不会写入被检查的仓库。
 - 沙箱限制的是**能力与资源**，不是恶意代码的语义：请只导入你信任来源的插件，
   并在导入前用 `rb plugin` 校验。
 

@@ -126,6 +126,10 @@ cargo clippy --all-targets --workspace -- -D warnings
 # Rust 测试
 cargo test --workspace
 
+# 示例插件构建 + ABI 校验，Action 评论脚本回归
+bash scripts/build-example-plugin.sh
+python3 scripts/test_action_comment.py
+
 # 前端 lint + 单测 + 构建
 cd ui && npm run lint && npm run test && npm run build
 ```
@@ -220,7 +224,20 @@ cargo run -p rb-core --bin rb plugin ./todo-scan.wasm
 cargo run -p rb-core --bin rb scan ./demo-repo --plugin ./todo-scan.wasm
 ```
 
-插件 ABI（`rb_alloc` / `rb_meta` / `rb_check`）、输入输出 JSON 与资源上限见 [`docs/plugins.md`](docs/plugins.md)。`--json` 输出中的 `pluginCount` 表示本次实际加载的插件数。
+插件 ABI（`rb_alloc` / `rb_meta` / `rb_check`）、输入输出 JSON 与资源上限见 [`docs/plugins.md`](docs/plugins.md)。`--json` 输出中的 `pluginCount` 表示本次实际加载的插件数；仓库自带最小示例插件 `examples/plugins/todo-scan/`，运行 `bash scripts/build-example-plugin.sh` 一键构建并校验。
+
+离线漏洞库与报告基线（CI 接入细节见 [`docs/ci-integration.md`](docs/ci-integration.md)）：
+
+```bash
+# 显式建立 / 刷新仓库内基线（原子写；约定路径 .repobalance/baseline.json）
+cargo run -p rb-core --bin rb scan ./demo-repo --save-baseline .repobalance/baseline.json
+
+# 带基线扫描：仅新增 Critical 以退出码 2 失败；--json 输出带 baseline 对比字段
+cargo run -p rb-core --bin rb scan ./demo-repo --ci --baseline .repobalance/baseline.json
+
+# 离线漏洞库索引：默认自动发现可执行文件旁的 vuln-index.jsonl(.gz)，也可显式指定
+cargo run -p rb-core --bin rb scan ./demo-repo --vuln-db ./vuln-index.jsonl.gz
+```
 
 ## 项目结构
 
@@ -282,8 +299,8 @@ repo-balance/
 - **CSP**: `default-src 'self'`（禁止外部资源加载）
 - **权限最小集**: `core:default` + `dialog:allow-open` + `core:event:default`（无 fs/shell）
 - **路径来源**: 仅系统目录选择对话框，无自由文本输入
-- **本地落盘范围**: 除用户主动导出的报告、应用数据目录的 `scan-history.json`（扫描历史）与 `plugins/`（用户显式导入的 WASM 检查器插件）外，仅有一处写入被检查仓库——用户在设置页保存的 `.repobalance-ignore`（忽略规则必须随仓库走，与 `.gitignore` 同理）；不触碰 git 对象库与提交历史
-- **默认不联网**: 本地扫描、评分、历史、导出与漏洞库导入全程不发起网络请求；出站仅限用户显式触发的两处——远程仓库体检（只对用户输入的 URL 做 HTTPS 浅克隆，不读取/保存凭证）与设置页「检查更新」（默认关闭，可开启启动时自动检查）——均不携带仓库内容或设备标识
+- **本地落盘范围**: 除用户主动导出的报告、应用数据目录的 `scan-history.json`（扫描历史）、`plugin-preferences.json`（插件启停偏好）、`vuln-index.jsonl`（用户导入的漏洞库索引）与 `plugins/`（用户显式导入的 WASM 检查器插件）外，被检查仓库内只有两处**显式可选写入**——用户在设置页保存的 `.repobalance-ignore`（忽略规则必须随仓库走，与 `.gitignore` 同理）与 CLI 显式传入 `--save-baseline FILE` 时原子写入的基线文件（约定 `.repobalance/baseline.json`，用于 Report as Code 基线对比；同目录临时文件 + rename，失败不破坏原文件；GUI 不写基线）；不触碰 git 对象库与提交历史
+- **默认不联网**: 本地扫描、评分、历史、导出、漏洞库导入与内置漏洞库基线读取全程不发起网络请求；离线漏洞库索引只在发布流水线构建阶段联网生成，运行时不提供联网更新；出站仅限用户显式触发的两处——远程仓库体检（只对用户输入的 URL 做 HTTPS 浅克隆，不读取/保存凭证）与设置页「检查更新」（默认关闭，可开启启动时自动检查）——均不携带仓库内容或设备标识
 - **插件沙箱**: WASM 检查器在 wasmi 解释器中运行，**禁止任何宿主导入**（无文件系统 / 网络 / 环境变量入口），并受燃料、内存与输出上限约束；插件加载失败在扫描启动前明确报错，不会静默跳过
 - **更新验签**: 更新包由发布流水线的 minisign 私钥签名、公钥内置，签名缺失或不匹配一律拒绝安装
 - **evidence 掩码**（内置检查器）：证据在 rb-core 构造时掩码，导出/IPC 不复原；WASM 插件结论由插件自行掩码（宿主不二次掩码，见 [`docs/plugins.md`](docs/plugins.md)）
@@ -295,7 +312,7 @@ repo-balance/
 > 以下仅为概要；未完成的功能一律标记为未完成，文档不超前于实现。
 > 已完成版本的能力归档见下方「版本历史」，逐条变更见 [`CHANGELOG.md`](CHANGELOG.md)。
 
-### 下一版本：v0.6.0（规划中）
+### 下一版本：v0.6.0（开发完成，待发布）
 
 > 完整范围、验收标准与风险见 [`docs/roadmap.md`](docs/roadmap.md)「下一版本 v0.6.0 规划」。
 
@@ -303,13 +320,10 @@ repo-balance/
 
 - [x] **WASM 检查器插件（沙箱 ABI v1）**：第三方检查器运行在 wasmi 零宿主导入沙箱中（无法访问文件系统 / 网络 / 环境变量），受 50M 指令燃料、64 MiB 内存、8 MiB 输出与 1000 条结论上限约束；ABI v1 以 JSON 进出（`rb_alloc` / `rb_meta` / `rb_check`），插件结论统一加 `plugin.<id>.` 命名空间；CLI `--plugin FILE` + `rb plugin FILE` 校验，设置页可导入 / 查看 / 移除（存于本机应用数据目录，不写入被检查仓库）；见 [`docs/plugins.md`](docs/plugins.md)
 - [x] **v0.5.0 发布后补齐（已合入 master）**：`cancel_scan` 代际 CAS、未扫描内容披露（`contentSkipped`）、PDF 雷达图标签溢出修复、发布流水线补建三平台 CLI 二进制、`action.yml` 的 `args` 改用 `shlex` 解析，以及相关文档一致性修正（逐条见 CHANGELOG「未发布」）
-
-**本版本待完成：**
-
-- [ ] **插件生态收口**：补最小示例插件与构建 / 校验回归；设置页插件启用 / 停用（停用不加载、不占维度覆盖度）；ABI v1 冻结，不做 ABI v2 / 在线插件市场
-- [ ] **漏洞库随包分发**：发版流水线生成离线基线索引，随安装包与 CLI 产物分发、开箱即用，仍可导入新版索引覆盖；运行时保持零网络
-- [ ] **Report as Code 基线（MVP）**：报告 JSON 增加 `schemaVersion`，`--save-baseline` / `--baseline` 按 finding id 输出新增 / 已消除 / 既有，CI 只拦新增 Critical，GitHub Action PR 评论分组展示新增 / 已消除；云端分享不做
-- [ ] **CI 接入补齐**：GitLab CI 模板与 pre-commit hook 示例
+- [x] **插件生态收口**：新增最小示例插件 `examples/plugins/todo-scan/` 与 `scripts/build-example-plugin.sh` 构建 / ABI 校验并纳入 CI 回归；设置页每插件启用 / 停用（偏好存本机 `plugin-preferences.json`，停用不加载、不校验、不占维度覆盖度）；ABI v1 冻结，不做 ABI v2 / 在线插件市场
+- [x] **漏洞库随包分发**：发版流水线 `vuln-index` job 以 `scripts/build-vuln-index.sh` 生成裁剪到受支持生态的确定性 gzip 索引（头部元数据注释，失败仅告警不阻断发布）；桌面端随安装包内置只读基线（设置页显示「内置基线：版本 / 条目数 / 更新时间」，仍可导入新版 JSONL / `.jsonl.gz` 原子覆盖）；三平台 CLI 产物随附 `vuln-index.jsonl.gz` 并自动发现（`--vuln-db` 显式优先，缺失 / 损坏告警退回结构检查）；运行时保持零网络；见 [`docs/distribution.md`](docs/distribution.md)
+- [x] **Report as Code 基线（MVP）**：报告 JSON 增加 `schemaVersion`；`--save-baseline FILE` 显式原子写基线（约定 `.repobalance/baseline.json`，不破坏原文件），`--baseline FILE` 按 finding id 输出新增 / 已消除 / 既有；带基线时 `--ci` / `--json` 仅在新增 Critical 时退出码 2，未带基线保持既有口径；`--json` 增加 `baseline` 对比字段；GitHub Action 增加 `baseline` 输入与 `new-critical-count` 等输出，PR 评论分组展示新增 / 已消除并沿用稳定标记原位更新、转义与截断；见 [`docs/ci-integration.md`](docs/ci-integration.md)
+- [x] **CI 接入补齐**：`docs/ci-integration.md` 新增 GitLab CI 模板（预编译 CLI 与源码构建两种）与 pre-commit hook 模板（`rb ignore` + `rb scan --ci`，可配基线）；云端分享 / 加密链接、rb-core C ABI / wasm、仓库基准分等明确不做
 
 ### 中长期（v0.6 → v1.0）
 

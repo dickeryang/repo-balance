@@ -28,3 +28,6 @@ tauri-plugin-process.workspace = true
 tokio = { version = "1", features = ["sync"] }
 typst = "0.13"
 typst-pdf = "0.13"
+
+[dev-dependencies]
+flate2.workspace = true

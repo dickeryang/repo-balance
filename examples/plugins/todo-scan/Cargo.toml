@@ -1,0 +1,18 @@
+[package]
+name = "todo-scan"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# 独立的 no_std WASM 插件示例：不依赖 rb-core / 宿主 SDK，只产出 cdylib。
+# 根 workspace 已 exclude 本目录；按 scripts/build-example-plugin.sh 构建。
+[lib]
+crate-type = ["cdylib"]
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true

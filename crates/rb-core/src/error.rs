@@ -35,6 +35,10 @@ pub enum RbError {
     #[error("插件错误: {0}")]
     Plugin(String),
 
+    /// Report as Code 基线读取 / 校验 / 写入失败。
+    #[error("基线错误: {0}")]
+    Baseline(String),
+
     /// 用户取消了扫描（远程克隆等扫描前阶段被中止）。
     #[error("扫描已取消")]
     Cancelled,

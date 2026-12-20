@@ -1,56 +1,212 @@
 #!/usr/bin/env bash
-# 生成仓衡离线漏洞库索引（vuln-index.jsonl）。
+# 生成仓衡离线漏洞库索引（vuln-index.jsonl 或 vuln-index.jsonl.gz）。
 #
 # 用法：
-#   bash scripts/build-vuln-index.sh [输出路径]
-# 默认输出：./vuln-index.jsonl（随后手工放到应用数据目录，见下方说明）
+#   bash scripts/build-vuln-index.sh [输出路径] [选项]
+#
+# 选项：
+#   --ecosystems LIST   仅保留指定生态（逗号分隔：npm,pypi,go,cargo,maven；
+#                       也接受 OSV 原名 PyPI / crates.io / Maven）。默认全部 5 个。
+#   --version VERSION   写入索引头部的版本号（默认取 RB_VULN_VERSION 或 dev）。
+#   --updated DATE      写入索引头部的更新时间（默认取 RB_VULN_UPDATED /
+#                       SOURCE_DATE_EPOCH（UTC 日期）/ unknown）。
+#   --gzip              强制 gzip 压缩（输出路径以 .gz 结尾时自动启用）。
+#   -h, --help          显示帮助。
+#
+# 默认输出：./vuln-index.jsonl（release 流水线输出 vuln-index.jsonl.gz 并随包分发）
 #
 # 行为：
-#   1. 从 OSV（https://osv.dev，Google 托管的公开漏洞库）下载各生态全量归档；
+#   1. 从 OSV（https://osv.dev，Google 托管的公开漏洞库）下载所选生态全量归档；
 #   2. 转换成仓衡的紧凑 JSONL 格式（每行一条公告），只保留匹配与展示所需字段；
-#   3. 输出到目标路径。
+#   3. 行顺序按 (生态, 包名小写, 公告 id) 排序、区间排序，首行写入
+#      `# repobalance-vuln-index version=… updated=… ecosystems=…` 元数据注释；
+#      gzip 使用固定 mtime=0，不写入文件名，保证相同输入与参数下字节确定性；
+#   4. 输出到目标路径（明文或 gzip）。
 #
 # 说明（重要）：
-#   - 本脚本是**开发者/运维手工执行**的离线数据准备步骤，不在 cargo build 或
-#     CI 中运行——仓衡运行时永远零网络，漏洞库是「带过来的数据」而非「联网查询」；
-#   - 生成产物放到应用数据目录后桌面端自动载入；CLI 用 --vuln-db FILE 指定；
-#   - 未放置索引时依赖维度照常做结构检查，不会报错。
+#   - 本脚本是**开发者/运维手工或发布流水线执行**的离线数据准备步骤，
+#     不在 cargo build 或应用运行时执行——仓衡运行时永远零网络，漏洞库是
+#     「带过来的只读数据」而非「联网查询」；
+#   - 桌面端内置基线索引随安装包分发（只读，不联网），用户仍可导入新版
+#     JSONL / .jsonl.gz 覆盖；CLI 默认自动发现可执行文件旁的索引，也可用
+#     --vuln-db FILE 显式指定；
+#   - 未放置索引或索引损坏时依赖维度照常做结构检查，不报错、不阻断扫描。
 #
 # 依赖：curl、unzip、python3（macOS/Linux 常见环境均自带）。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OUT="${1:-$ROOT/vuln-index.jsonl}"
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+OUT="$ROOT/vuln-index.jsonl"
+ECOSYSTEMS_ARG="${RB_VULN_ECOSYSTEMS:-}"
+VERSION="${RB_VULN_VERSION:-dev}"
+UPDATED="${RB_VULN_UPDATED:-}"
+FORCE_GZIP=0
+OUT_SET=0
 
 info() { echo "[漏洞库] $*"; }
 die() { echo "[漏洞库] 错误: $*" >&2; exit 1; }
+
+usage() {
+  sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --ecosystems)
+      [[ $# -ge 2 ]] || die "--ecosystems 需要生态列表"
+      ECOSYSTEMS_ARG="$2"
+      shift 2
+      ;;
+    --ecosystems=*)
+      ECOSYSTEMS_ARG="${1#*=}"
+      shift
+      ;;
+    --version)
+      [[ $# -ge 2 ]] || die "--version 需要版本号"
+      VERSION="$2"
+      shift 2
+      ;;
+    --version=*)
+      VERSION="${1#*=}"
+      shift
+      ;;
+    --updated)
+      [[ $# -ge 2 ]] || die "--updated 需要日期"
+      UPDATED="$2"
+      shift 2
+      ;;
+    --updated=*)
+      UPDATED="${1#*=}"
+      shift
+      ;;
+    --gzip)
+      FORCE_GZIP=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      if [[ $# -gt 0 ]]; then
+        [[ "$OUT_SET" -eq 0 ]] || die "只能指定一个输出路径"
+        OUT="$1"
+        OUT_SET=1
+        shift
+      fi
+      [[ $# -eq 0 ]] || die "多余的参数: $*"
+      ;;
+    -*)
+      die "未知选项: $1（使用 --help 查看用法）"
+      ;;
+    *)
+      [[ "$OUT_SET" -eq 0 ]] || die "只能指定一个输出路径（多余的参数: $1）"
+      OUT="$1"
+      OUT_SET=1
+      shift
+      ;;
+  esac
+done
 
 for tool in curl unzip python3; do
   command -v "$tool" >/dev/null 2>&1 || die "缺少依赖: $tool"
 done
 
-# OSV 生态名 → 归档路径段。仅收录仓衡依赖维度支持的五个生态。
-ECOSYSTEMS="npm PyPI Go crates.io Maven"
+# 默认全部 5 个生态；规范化到 OSV 目录名，并按固定顺序去重，保证头部元数据确定。
+ALL_ECOSYSTEMS=("npm" "PyPI" "Go" "crates.io" "Maven")
+normalize_eco() {
+  case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+    npm) echo "npm" ;;
+    pypi|py) echo "PyPI" ;;
+    go) echo "Go" ;;
+    cargo|crates|crates.io|cratesio) echo "crates.io" ;;
+    maven) echo "Maven" ;;
+    *) return 1 ;;
+  esac
+}
+eco_short() {
+  case "$1" in
+    npm) echo "npm" ;;
+    PyPI) echo "pypi" ;;
+    Go) echo "go" ;;
+    crates.io) echo "cargo" ;;
+    Maven) echo "maven" ;;
+  esac
+}
 
-BASE_URL="https://osv-vulnerabilities.storage.googleapis.com"
+if [[ -z "$ECOSYSTEMS_ARG" ]]; then
+  ECOSYSTEMS_ARG="npm,PyPI,Go,crates.io,Maven"
+fi
+ECOSYSTEMS_ARG="${ECOSYSTEMS_ARG// /,}"
+IFS=',' read -r -a REQUESTED <<< "$ECOSYSTEMS_ARG"
+SELECTED=()
+for req in "${REQUESTED[@]}"; do
+  [[ -z "$req" ]] && continue
+  norm="$(normalize_eco "$req")" || die "不支持的生态: $req（可选: npm,pypi,go,cargo,maven）"
+  SELECTED+=("$norm")
+done
+ECOSYSTEMS=()
+for eco in "${ALL_ECOSYSTEMS[@]}"; do
+  for sel in "${SELECTED[@]}"; do
+    if [[ "$sel" == "$eco" ]]; then
+      ECOSYSTEMS+=("$eco")
+      break
+    fi
+  done
+done
+[[ ${#ECOSYSTEMS[@]} -gt 0 ]] || die "至少选择一个生态"
 
-for eco in $ECOSYSTEMS; do
-  # OSV 归档路径对大小写与点号敏感：crates.io / PyPI / Maven / Go / npm
+ECOSYSTEM_SHORTS=""
+for eco in "${ECOSYSTEMS[@]}"; do
+  short="$(eco_short "$eco")"
+  if [[ -z "$ECOSYSTEM_SHORTS" ]]; then
+    ECOSYSTEM_SHORTS="$short"
+  else
+    ECOSYSTEM_SHORTS="$ECOSYSTEM_SHORTS,$short"
+  fi
+done
+
+# 元数据只允许单 token（避免破坏首行注释格式）。
+[[ "$VERSION" =~ ^[A-Za-z0-9._+-]+$ ]] || die "非法的版本号: $VERSION（仅允许字母数字 . _ + -）"
+if [[ -z "$UPDATED" && -n "${SOURCE_DATE_EPOCH:-}" ]]; then
+  UPDATED="$(python3 - "$SOURCE_DATE_EPOCH" <<'PY'
+import datetime, sys
+ts = int(sys.argv[1])
+print(datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%d"))
+PY
+)"
+fi
+if [[ -z "$UPDATED" ]]; then
+  UPDATED="unknown"
+fi
+[[ "$UPDATED" =~ ^[A-Za-z0-9._+-]+$ ]] || die "非法的更新时间: $UPDATED"
+
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+BASE_URL="${OSV_BASE_URL:-https://osv-vulnerabilities.storage.googleapis.com}"
+
+for eco in "${ECOSYSTEMS[@]}"; do
   info "下载 $eco 归档…"
-  curl -fsSL --retry 3 --retry-delay 2 \
+  curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 --max-time 900 \
     "$BASE_URL/$eco/all.zip" -o "$TMP/$eco.zip" \
     || die "下载 $eco 归档失败（检查网络或 OSV 可用性）"
   mkdir -p "$TMP/$eco"
   unzip -q -o "$TMP/$eco.zip" -d "$TMP/$eco" || die "解压 $eco 归档失败"
 done
 
+mkdir -p "$(dirname "$OUT")"
 info "转换为紧凑 JSONL…"
-python3 - "$TMP" "$OUT" <<'PY'
-import json, os, sys, glob
+COUNT="$(python3 - "$TMP" "$OUT" "$VERSION" "$UPDATED" "$ECOSYSTEM_SHORTS" "$FORCE_GZIP" <<'PY'
+import gzip
+import glob
+import io
+import json
+import os
+import sys
 
-tmp, out = sys.argv[1], sys.argv[2]
+tmp, out, version, updated, eco_shorts, force_gzip = sys.argv[1:7]
 
 # OSV 生态名 → 仓衡索引内的短名（须与 rb-core VulnEcosystem 的 serde 名一致）
 ECO_MAP = {
@@ -91,11 +247,12 @@ def sev_of(adv, affected):
             return "info"
     return None
 
-for eco_dir in os.listdir(tmp):
+# 固定遍历顺序：即使不同文件系统的 os.listdir 顺序不同也不影响结果。
+for eco_dir in sorted(os.listdir(tmp)):
     eco = ECO_MAP.get(eco_dir)
     if not eco:
         continue
-    for path in glob.glob(os.path.join(tmp, eco_dir, "*.json")):
+    for path in sorted(glob.glob(os.path.join(tmp, eco_dir, "*.json"))):
         try:
             with open(path, encoding="utf-8") as fh:
                 adv = json.load(fh)
@@ -118,8 +275,7 @@ for eco_dir in os.listdir(tmp):
                     continue
                 # OSV 语义：events 中每个 "introduced" 开启一段受影响区间，
                 # 由紧随的 fixed / last_affected 关闭；漏洞修复后再次引入会出现
-                # 多轮 introduced。此前只保留一对且后值覆盖前值：早期受影响
-                # 版本整段丢失，甚至产出 introduced > fixed 的死条目（永不命中）。
+                # 多轮 introduced。
                 cur = None
                 for ev in r.get("events") or []:
                     if "introduced" in ev:
@@ -158,21 +314,47 @@ for eco_dir in os.listdir(tmp):
                 rec["sev"] = "critical"
 
 rows = [records[k] for k in sorted(records)]
-with open(out, "w", encoding="utf-8") as fh:
+header = (
+    f"# repobalance-vuln-index version={version} updated={updated} "
+    f"ecosystems={eco_shorts}\n"
+)
+
+def write_lines(fh):
+    fh.write(header)
     for r in rows:
-        # 去掉空值字段，压缩体积
+        # 去掉空值字段并排序区间，压缩体积且保证确定性输出
         r["ranges"] = [{k: v for k, v in rg.items() if v is not None} for rg in r["ranges"]]
+        r["ranges"].sort(
+            key=lambda rg: (
+                rg.get("introduced") or "",
+                rg.get("fixed") or "",
+                rg.get("last_affected") or "",
+            )
+        )
         if r["sev"] is None:
             del r["sev"]
         if not r["summary"]:
             del r["summary"]
         fh.write(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n")
 
-print(f"{len(rows)}")
-PY
+compress = force_gzip == "1" or out.endswith(".gz")
+if compress:
+    # 固定 mtime=0、不写入文件名：相同输入与参数产出完全相同的 gzip 字节。
+    with open(out, "wb") as raw:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=9) as gz:
+            buf = io.TextIOWrapper(gz, encoding="utf-8", newline="\n", write_through=True)
+            write_lines(buf)
+            buf.flush()
+            buf.detach()
+else:
+    with open(out, "w", encoding="utf-8", newline="\n") as fh:
+        write_lines(fh)
 
-COUNT=$(wc -l < "$OUT" | tr -d ' ')
-SIZE=$(du -h "$OUT" | awk '{print $1}')
-info "已生成: ${OUT}（$COUNT 条公告，约 $SIZE）"
-info "桌面端：复制到应用数据目录并命名为 vuln-index.jsonl"
-info "CLI   ：rb scan . --ci --vuln-db $OUT"
+print(len(rows))
+PY
+)"
+
+SIZE="$(du -h "$OUT" | awk '{print $1}')"
+info "已生成: ${OUT}（${COUNT} 条公告，${SIZE}，生态: ${ECOSYSTEMS[*]}，版本: ${VERSION}，更新: ${UPDATED}）"
+info "桌面端：发布流水线将索引随安装包内置；用户也可在设置页导入 JSONL / .jsonl.gz 覆盖"
+info "CLI   ：随包索引放在可执行文件旁自动发现，或 rb scan . --ci --vuln-db $OUT"

@@ -9,10 +9,106 @@
 pub mod manifest;
 pub mod version;
 
+use std::io::Read;
+
 use crate::error::RbError;
 use crate::model::vuln::{Advisory, VulnIndex};
 
 pub use manifest::{parse_dep_file, ParsedDep};
+
+/// 漏洞库索引体积上限（解压后 / 明文均适用）：防止压缩炸弹或误选超大文件耗尽内存。
+pub const MAX_INDEX_BYTES: usize = 512 * 1024 * 1024;
+
+/// 索引元数据注释行前缀（由 `scripts/build-vuln-index.sh` 写入首行）。
+pub const INDEX_METADATA_PREFIX: &str = "# repobalance-vuln-index";
+
+/// 索引头部元数据（全部可选：手工构造 / 旧索引可缺省）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IndexMetadata {
+    /// 索引版本（如 `v0.6.0` 或 `dev`）。
+    pub version: Option<String>,
+    /// 索引更新时间（如 `2026-12-20` 或 Unix 秒字符串）。
+    pub updated: Option<String>,
+    /// 裁剪保留的生态短名列表（`npm` / `pypi` / `go` / `cargo` / `maven`）。
+    pub ecosystems: Vec<String>,
+}
+
+/// 解析索引头部 `# repobalance-vuln-index ...` 元数据注释。
+///
+/// 只扫描文件开头的连续注释 / 空行块；遇到第一条数据行即停止，
+/// 避免把正文中恰好以注释前缀开头的内容误当元数据。
+pub fn parse_index_metadata(jsonl: &str) -> IndexMetadata {
+    let mut meta = IndexMetadata::default();
+    for line in jsonl.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !line.starts_with('#') {
+            break;
+        }
+        let Some(rest) = line.strip_prefix(INDEX_METADATA_PREFIX) else {
+            continue;
+        };
+        if !rest.chars().next().is_none_or(|c| c.is_whitespace()) {
+            continue;
+        }
+        for token in rest.split_whitespace() {
+            if let Some(value) = token.strip_prefix("version=") {
+                if !value.is_empty() {
+                    meta.version = Some(value.to_owned());
+                }
+            } else if let Some(value) = token.strip_prefix("updated=") {
+                if !value.is_empty() && value != "unknown" {
+                    meta.updated = Some(value.to_owned());
+                }
+            } else if let Some(value) = token.strip_prefix("ecosystems=") {
+                meta.ecosystems = value
+                    .split(',')
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+            }
+        }
+    }
+    meta
+}
+
+/// 把索引文件字节解码为 UTF-8 JSONL 文本：自动识别 gzip（magic `1f 8b`）并解压。
+///
+/// 仅做内存内解码，不触碰文件系统 / 网络；解压后与明文均受
+/// [`MAX_INDEX_BYTES`] 上限约束（防压缩炸弹）。
+pub fn decode_index_bytes(bytes: &[u8]) -> Result<String, RbError> {
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        let mut limited =
+            flate2::read::GzDecoder::new(bytes).take((MAX_INDEX_BYTES as u64).saturating_add(1));
+        let mut out = Vec::new();
+        limited
+            .read_to_end(&mut out)
+            .map_err(|e| RbError::VulnDb(format!("解压 gzip 索引失败: {e}")))?;
+        if out.len() > MAX_INDEX_BYTES {
+            return Err(RbError::VulnDb(format!(
+                "解压后索引超过上限 {MAX_INDEX_BYTES} 字节"
+            )));
+        }
+        String::from_utf8(out)
+            .map_err(|_| RbError::VulnDb("漏洞库索引不是合法的 UTF-8 文本".to_owned()))
+    } else {
+        if bytes.len() > MAX_INDEX_BYTES {
+            return Err(RbError::VulnDb(format!(
+                "漏洞库索引超过上限 {MAX_INDEX_BYTES} 字节"
+            )));
+        }
+        String::from_utf8(bytes.to_vec())
+            .map_err(|_| RbError::VulnDb("漏洞库索引不是合法的 UTF-8 文本".to_owned()))
+    }
+}
+
+/// 从文件字节加载离线漏洞库索引（支持明文 JSONL 与 `.jsonl.gz`）。
+pub fn load_index_bytes(bytes: &[u8]) -> Result<VulnIndex, RbError> {
+    let text = decode_index_bytes(bytes)?;
+    load_index(&text)
+}
 
 /// 索引文件格式：每行一个 JSON 对象（JSONL），字段见 [`Advisory`]。
 ///
@@ -99,5 +195,72 @@ mod tests {
     #[test]
     fn 加载索引_空输入报错() {
         assert!(load_index("").is_err());
+    }
+
+    /// gzip 索引自动识别并解压加载；明文与压缩两种形态结果一致。
+    #[test]
+    fn 加载索引_支持gzip字节() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let jsonl = concat!(
+            "# repobalance-vuln-index version=v0.6.0 updated=2026-12-20 ecosystems=npm,cargo\n",
+            r#"{"id":"GHSA-1","eco":"npm","pkg":"lodash","ranges":[{"introduced":"0","fixed":"4.17.21"}]}"#,
+            "\n"
+        );
+        let plain = load_index_bytes(jsonl.as_bytes()).unwrap();
+        assert_eq!(plain.len(), 1);
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(jsonl.as_bytes()).unwrap();
+        let gz = encoder.finish().unwrap();
+        assert!(gz.starts_with(&[0x1f, 0x8b]));
+        let decoded = load_index_bytes(&gz).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert!(
+            decoded
+                .matches(VulnEcosystem::Npm, "lodash", "4.17.20")
+                .len()
+                == 1
+        );
+
+        // 编码器输出固定 mtime 的 gzip 与运行时解压兼容（脚本侧用 mtime=0 实现确定性）。
+        let mut header = gz.clone();
+        header[4] = 0;
+        header[5] = 0;
+        header[6] = 0;
+        header[7] = 0;
+        assert_eq!(load_index_bytes(&header).unwrap().len(), 1);
+    }
+
+    /// 损坏 gzip / 非 UTF-8 字节返回明确的 VulnDb 错误，不 panic。
+    #[test]
+    fn 加载索引_损坏压缩或非UTF8报错() {
+        let err = load_index_bytes(&[0x1f, 0x8b, 0x00, 0x01]).unwrap_err();
+        assert!(err.to_string().contains("漏洞库"), "{err}");
+        let err = load_index_bytes(&[0xff, 0xfe, 0x00]).unwrap_err();
+        assert!(err.to_string().contains("UTF-8"), "{err}");
+    }
+
+    /// 元数据注释解析 version / updated / ecosystems；缺省与旧索引返回空字段。
+    #[test]
+    fn 解析索引元数据_版本时间与生态() {
+        let head = concat!(
+            "# 普通注释\n",
+            "# repobalance-vuln-index version=v0.6.0 updated=2026-12-20 ecosystems=npm,cargo\n",
+            r#"{"id":"A","eco":"npm","pkg":"a"}"#,
+            "\n",
+            "# repobalance-vuln-index version=ignored\n"
+        );
+        let meta = parse_index_metadata(head);
+        assert_eq!(meta.version.as_deref(), Some("v0.6.0"));
+        assert_eq!(meta.updated.as_deref(), Some("2026-12-20"));
+        assert_eq!(meta.ecosystems, vec!["npm", "cargo"]);
+        assert_eq!(parse_index_metadata(""), IndexMetadata::default());
+        assert_eq!(
+            parse_index_metadata("# repobalance-vuln-index updated=unknown\n"),
+            IndexMetadata::default()
+        );
     }
 }

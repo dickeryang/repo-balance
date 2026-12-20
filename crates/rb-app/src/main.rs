@@ -8,8 +8,8 @@ use commands::{
     cancel_scan, check_ignore_rules, export_custom_rules, export_report, export_scan_history,
     ignore_defaults, import_custom_rules, import_plugin, import_scan_history, import_vuln_index,
     list_plugins, load_scan_history, read_ignore_rules, remove_plugin, repo_info,
-    save_scan_history, scan_estimate, select_directories, select_directory, start_remote_scan,
-    start_scan, vuln_index_info, write_ignore_rules,
+    save_scan_history, scan_estimate, select_directories, select_directory, set_plugin_enabled,
+    start_remote_scan, start_scan, vuln_index_info, write_ignore_rules,
 };
 use state::ScanState;
 
@@ -41,6 +41,7 @@ fn main() {
             list_plugins,
             import_plugin,
             remove_plugin,
+            set_plugin_enabled,
             read_ignore_rules,
             write_ignore_rules,
             check_ignore_rules,

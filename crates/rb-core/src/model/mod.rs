@@ -77,6 +77,7 @@ mod tests {
     #[test]
     fn scan_report_json_roundtrip_is_stable() {
         let r = ScanReport {
+            schema_version: crate::model::report::REPORT_SCHEMA_VERSION.into(),
             repo_path: "/tmp/demo".into(),
             findings: Vec::new(),
             scores: Scores {

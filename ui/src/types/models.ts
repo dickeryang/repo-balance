@@ -252,7 +252,7 @@ export interface TrendRepo {
   latestAt: number
 }
 
-/** 离线漏洞库索引状态（应用数据目录下 vuln-index.jsonl）。 */
+/** 离线漏洞库索引状态（用户导入覆盖 > 随安装包内置基线）。 */
 export interface VulnIndexInfo {
   /** 公告条数。 */
   entries: number
@@ -260,6 +260,10 @@ export interface VulnIndexInfo {
   updatedAt: number | null
   /** 索引文件体积（字节）。 */
   bytes: number
+  /** 索引来源：'user' 用户导入覆盖，'builtin' 随包内置基线。 */
+  source: string
+  /** 索引头部元数据版本（旧索引 / 用户自建可缺省为空串）。 */
+  version: string
 }
 
 /** 已导入的 WASM 检查器插件（应用数据目录 plugins/）。 */
@@ -280,6 +284,8 @@ export interface PluginInfo {
   bytes: number
   /** 加载 / 校验失败原因；null 表示可用。 */
   error: string | null
+  /** 本机启停偏好：false 表示已停用（不参与扫描、不校验、不计入维度覆盖度）。 */
+  enabled: boolean
 }
 
 /** 忽略规则静态检查的问题类别（与后端 IgnoreLintKind 一致，snake_case）。 */

@@ -128,8 +128,12 @@ cargo clippy --all-targets --workspace -- -D warnings
 # Rust tests
 cargo test --workspace
 
-# Frontend lint + build
-cd ui && npm run lint && npm run build
+# Example plugin build + ABI validation, Action comment script regression
+bash scripts/build-example-plugin.sh
+python3 scripts/test_action_comment.py
+
+# Frontend lint + unit tests + build
+cd ui && npm run lint && npm run test && npm run build
 ```
 
 > CI also runs two separate jobs: **dependency licence & vulnerability audit** (cargo-deny, configured in [`deny.toml`](deny.toml)) and a **rb-core coverage summary** (cargo-llvm-cov).
@@ -220,7 +224,20 @@ cargo run -p rb-core --bin rb plugin ./todo-scan.wasm
 cargo run -p rb-core --bin rb scan ./demo-repo --plugin ./todo-scan.wasm
 ```
 
-The plugin ABI (`rb_alloc` / `rb_meta` / `rb_check`), input/output JSON and resource limits are documented in [`docs/plugins.md`](docs/plugins.md) (Chinese). In `--json` output, `pluginCount` is the number of plugins actually loaded for the scan.
+The plugin ABI (`rb_alloc` / `rb_meta` / `rb_check`), input/output JSON and resource limits are documented in [`docs/plugins.md`](docs/plugins.md) (Chinese). In `--json` output, `pluginCount` is the number of plugins actually loaded for the scan. A minimal example plugin ships in `examples/plugins/todo-scan/`; run `bash scripts/build-example-plugin.sh` to build and validate it.
+
+Offline advisory DB and report baselines (see [`docs/ci-integration.md`](docs/ci-integration.md) for CI details):
+
+```bash
+# Explicitly create / refresh an in-repo baseline (atomic write; convention .repobalance/baseline.json)
+cargo run -p rb-core --bin rb scan ./demo-repo --save-baseline .repobalance/baseline.json
+
+# Scan against the baseline: only new Critical findings exit with code 2; --json gains a baseline diff
+cargo run -p rb-core --bin rb scan ./demo-repo --ci --baseline .repobalance/baseline.json
+
+# Offline advisory index: auto-discovered next to the executable (vuln-index.jsonl(.gz)), or pass one explicitly
+cargo run -p rb-core --bin rb scan ./demo-repo --vuln-db ./vuln-index.jsonl.gz
+```
 
 ## Project Structure
 
@@ -282,8 +299,8 @@ repo-balance/
 - **CSP**: `default-src 'self'` (no external resource loading)
 - **Minimal permissions**: `core:default` + `dialog:allow-open` + `core:event:default` + `updater:default` + `process:default` (no fs/shell)
 - **Path sources**: system directory picker only — no free-text path input
-- **Local writes**: besides reports the user exports explicitly, the only files written are `scan-history.json` and `plugins/` (explicitly imported WASM checkers) in the app data directory and — the one write into the repository being checked — `.repobalance-ignore` when the user saves ignore rules (they must travel with the repository); the git object database and commit history are never touched
-- **Offline by default**: local scanning, scoring, history, export and advisory-DB import make no network request; outbound traffic is limited to two user-initiated actions — remote repository checkup (HTTPS shallow clone of the URL the user entered, no credentials read or stored) and the manual update check (off by default, optional check-on-startup) — neither carries repository content or device identifiers
+- **Local writes**: besides reports the user exports explicitly, files written in the app data directory are `scan-history.json`, `plugin-preferences.json` (plugin enable/disable preferences), `vuln-index.jsonl` (user-imported advisory index) and `plugins/` (explicitly imported WASM checkers). Inside the repository being checked there are exactly two **explicit opt-in writes** — `.repobalance-ignore` when the user saves ignore rules (they must travel with the repository) and a baseline file written atomically when the CLI is explicitly passed `--save-baseline FILE` (conventionally `.repobalance/baseline.json` for Report as Code diffs; unique temp file + rename, failures leave the old file intact; the GUI never writes a baseline); the git object database and commit history are never touched
+- **Offline by default**: local scanning, scoring, history, export, advisory-DB import and reading the bundled advisory baseline make no network request; the bundled advisory index is fetched only at release-pipeline build time and the app offers no online index updates; outbound traffic is limited to two user-initiated actions — remote repository checkup (HTTPS shallow clone of the URL the user entered, no credentials read or stored) and the manual update check (off by default, optional check-on-startup) — neither carries repository content or device identifiers
 - **Plugin sandbox**: WASM checkers run in the wasmi interpreter with **all host imports forbidden** (no filesystem / network / environment entry points) and are bounded by fuel, memory and output limits; a plugin that fails to load blocks the scan with an explicit error instead of being skipped silently
 - **Signed updates**: installers are signed with a minisign private key in the release pipeline and the public key is embedded; a missing or mismatched signature is rejected
 - **Masked evidence** (built-in checkers): evidence is masked when constructed in `rb-core`; export/IPC never restores it. WASM plugin findings must mask their own evidence per [`docs/plugins.md`](docs/plugins.md) (the host does not re-mask plugin output)
@@ -309,7 +326,7 @@ Dimensions with no registered checker score `None` (shown as **N/A**) instead of
 > The list below is a summary only; unimplemented features are never marked as done — documentation never runs ahead of the code.
 > Capabilities shipped in past versions are archived under "Version History" below; per-change records live in [`CHANGELOG.md`](CHANGELOG.md).
 
-### Next version: v0.6.0 (planned)
+### Next version: v0.6.0 (development complete, pending release)
 
 > Full scope, acceptance criteria and risks live in the "下一版本 v0.6.0 规划" section of [`docs/roadmap.md`](docs/roadmap.md) (Chinese).
 
@@ -317,13 +334,10 @@ Dimensions with no registered checker score `None` (shown as **N/A**) instead of
 
 - [x] **WASM checker plugins (sandbox ABI v1)** — third-party checkers run in a wasmi sandbox with **zero host imports** (no filesystem / network / environment access) and are bounded by 50M fuel, 64 MiB memory, 8 MiB output and 1,000 findings per call; ABI v1 exchanges JSON via `rb_alloc` / `rb_meta` / `rb_check`, and plugin findings are namespaced as `plugin.<id>.`; the CLI offers `--plugin FILE` plus `rb plugin FILE` validation, while the settings page can import / list / remove plugins (stored in the local app data directory, never written into the checked repository); see [`docs/plugins.md`](docs/plugins.md)
 - [x] **Post-v0.5.0 fixes (merged on master)** — generation CAS for `cancel_scan`, disclosure of skipped content (`contentSkipped`), PDF radar label overflow fix, release-workflow build of three-platform CLI binaries, `shlex` parsing for `action.yml` args, and related documentation consistency fixes (details in CHANGELOG "未发布")
-
-**Still to do in this version:**
-
-- [ ] **Plugin ecosystem wrap-up** — add a minimal example plugin with build / validation regression; per-plugin enable / disable in settings (disabled plugins are not loaded and do not count toward dimension coverage); ABI v1 is frozen, no ABI v2 or online plugin marketplace
-- [ ] **Bundled advisory DB** — the release pipeline builds an offline baseline index shipped with the installer and CLI artifacts, usable out of the box and still replaceable by importing a newer index; still zero network at runtime
-- [ ] **Report as Code baseline (MVP)** — report JSON gains `schemaVersion`; `--save-baseline` / `--baseline` diff findings by finding id into new / resolved / existing, CI fails only on new Critical findings, and the GitHub Action PR comment groups new / resolved; cloud sharing is out of scope
-- [ ] **CI integration follow-ups** — GitLab CI template and pre-commit hook examples
+- [x] **Plugin ecosystem wrap-up** — a minimal example plugin (`examples/plugins/todo-scan/`) plus `scripts/build-example-plugin.sh` build / ABI validation wired into CI regression; per-plugin enable / disable toggle in settings (preferences stored locally in `plugin-preferences.json`; disabled plugins are not loaded, not validated and do not count toward dimension coverage); ABI v1 is frozen, no ABI v2 or online plugin marketplace
+- [x] **Bundled advisory DB** — the release pipeline's `vuln-index` job runs `scripts/build-vuln-index.sh` to produce a deterministic gzip index trimmed to supported ecosystems (metadata header comment; failure only warns and never blocks the release); the desktop app ships a read-only built-in baseline (settings show "Built-in baseline: version / advisories / updated" and users can still atomically override it with a newer JSONL / `.jsonl.gz`); three-platform CLI archives bundle `vuln-index.jsonl.gz`, auto-discovered next to the executable (`--vuln-db` takes precedence; missing / corrupt indexes warn and fall back to structural checks); still zero network at runtime; see [`docs/distribution.md`](docs/distribution.md)
+- [x] **Report as Code baseline (MVP)** — report JSON gains `schemaVersion`; `--save-baseline FILE` explicitly writes a baseline atomically (convention `.repobalance/baseline.json`, old file preserved on failure), and `--baseline FILE` diffs by finding id into new / resolved / existing; with a baseline `--ci` / `--json` exit with code 2 only for new Critical findings, while the no-baseline behaviour is unchanged; `--json` adds a `baseline` diff object; the GitHub Action gains a `baseline` input and `new-critical-count` etc. outputs, and the PR comment groups new / resolved while keeping the stable marker in-place update, escaping and truncation rules; see [`docs/ci-integration.md`](docs/ci-integration.md)
+- [x] **CI integration follow-ups** — `docs/ci-integration.md` adds GitLab CI templates (prebuilt CLI and source-build variants) and a pre-commit hook template (`rb ignore` + `rb scan --ci`, optionally with a baseline); cloud sharing / encrypted links, rb-core C ABI / wasm and repository benchmark scores remain explicitly out of scope
 
 ### Mid / long term (v0.6 → v1.0)
 

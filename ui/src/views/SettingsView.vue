@@ -77,8 +77,18 @@ onMounted(refreshVulnInfo)
     <h2>{{ t('vuln.title') }}</h2>
     <div class="vuln-status">
       <template v-if="vulnInfo">
-        <span class="badge ok">
+        <span class="badge" :class="vulnInfo.source === 'user' ? 'user' : 'ok'">
+          {{
+            vulnInfo.source === 'user'
+              ? t('vuln.sourceUser')
+              : t('vuln.sourceBuiltin')
+          }}
+        </span>
+        <span class="dim">
           {{ t('vuln.loaded').replace('{n}', String(vulnInfo.entries)) }}
+        </span>
+        <span v-if="vulnInfo.version" class="dim">
+          {{ t('vuln.version').replace('{v}', vulnInfo.version) }}
         </span>
         <span class="dim">
           {{
@@ -90,6 +100,17 @@ onMounted(refreshVulnInfo)
       </template>
       <span v-else class="badge muted">{{ t('vuln.missing') }}</span>
     </div>
+    <p v-if="vulnInfo && vulnInfo.source === 'builtin'" class="dim baseline-line">
+      {{
+        t('vuln.builtinInfo')
+          .replace('{version}', vulnInfo.version || '—')
+          .replace('{n}', String(vulnInfo.entries))
+          .replace('{date}', fmtUpdatedAt(vulnInfo.updatedAt))
+      }}
+    </p>
+    <p v-if="vulnInfo && vulnInfo.source === 'user'" class="dim baseline-line">
+      {{ t('vuln.userOverride') }}
+    </p>
     <div class="vuln-actions">
       <el-button size="small" @click="importVulnIndex">{{ t('vuln.import') }}</el-button>
       <el-button size="small" plain @click="refreshVulnInfo">{{ t('vuln.refresh') }}</el-button>
@@ -134,6 +155,16 @@ onMounted(refreshVulnInfo)
 .badge.ok {
   color: var(--ok);
   background: rgba(79, 240, 122, 0.12);
+}
+.badge.user {
+  color: var(--accent, var(--text));
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+}
+.baseline-line {
+  margin-top: 8px;
+  font-size: 11px;
+  line-height: 1.7;
 }
 .badge.muted {
   color: var(--text-dim);
