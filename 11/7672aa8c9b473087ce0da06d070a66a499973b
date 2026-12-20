@@ -1,0 +1,23 @@
+crates/rb-core/src/git/repo.rs
+  s_337480b8f74581::t_2feafa63bd5be4 600-602,728-729,864-890
+  s_337480b8f74581::t_c86a6809c642f3 892,1398-1427
+  s_337480b8f74581::t_2c93796124d894 891,893
+crates/rb-core/src/checker/commit_habits.rs
+  s_337480b8f74581::t_c86a6809c642f3 521-538
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "117672aa8c9b473087ce0da06d070a66a499973b",
+  "prompts": {},
+  "sessions": {
+    "s_337480b8f74581": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d6e6795c6ffetYARp6fMd3Kowq",
+        "model": "deepseek-v4.1-flash-free"
+      },
+      "human_author": "dickeryang <dickeryang@foxmail.com>"
+    }
+  }
+}
