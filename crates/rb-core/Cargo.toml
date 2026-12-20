@@ -7,6 +7,12 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[features]
+# 仅发布流水线的 macOS 通用构建启用：libgit2-sys 在 unix 上即使 macOS 使用
+# SecureTransport 仍依赖 openssl-sys，交叉编译 x86_64 时无法复用 arm64 系统
+# OpenSSL；启用 vendored 静态编译，产物也不依赖 Homebrew 动态库。
+vendored-openssl = ["git2/vendored-openssl"]
+
 [dependencies]
 git2.workspace = true
 rayon.workspace = true

@@ -66,7 +66,9 @@ jobs:
           - os: windows-latest
             args: ""
           - os: macos-latest
-            args: "--target universal-apple-darwin"
+            # libgit2-sys 在 macOS 仍会链接 openssl-sys（libgit2 本身走 SecureTransport）；
+            # 通用二进制交叉编译不能使用 Homebrew 单架构 OpenSSL，改静态内嵌确保可移植。
+            args: "--target universal-apple-darwin --features vendored-openssl"
           - os: ubuntu-22.04
             args: ""
     runs-on: ${{ matrix.os }}
@@ -210,8 +212,8 @@ jobs:
           set -euo pipefail
           case "$RUNNER_OS" in
             macOS)
-              cargo build --release -p rb-core --bin rb --target aarch64-apple-darwin
-              cargo build --release -p rb-core --bin rb --target x86_64-apple-darwin
+              cargo build --release -p rb-core --bin rb --target aarch64-apple-darwin --features vendored-openssl
+              cargo build --release -p rb-core --bin rb --target x86_64-apple-darwin --features vendored-openssl
               mkdir -p target/universal-apple-darwin/release
               lipo -create \
                 target/aarch64-apple-darwin/release/rb \

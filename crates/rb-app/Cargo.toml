@@ -12,6 +12,8 @@ authors.workspace = true
 # 前端改从 devUrl 加载（需 vite dev server 在 5173 运行），直接跑二进制会白屏。
 # `cargo tauri build` 会自动启用；纯 cargo release 构建必须显式加 --features custom-protocol。
 custom-protocol = ["tauri/custom-protocol"]
+# 透传给 rb-core：macOS 发布流水线以 `--features vendored-openssl` 触发。
+vendored-openssl = ["rb-core/vendored-openssl"]
 
 [build-dependencies]
 tauri-build.workspace = true
