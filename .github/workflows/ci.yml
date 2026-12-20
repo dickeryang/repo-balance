@@ -78,8 +78,10 @@ jobs:
       - name: 示例插件构建与 ABI 校验
         run: bash scripts/build-example-plugin.sh
 
-      - name: Action 评论脚本回归
-        run: python3 scripts/test_action_comment.py
+      - name: Action 与漏洞库脚本回归
+        run: |
+          python3 scripts/test_action_comment.py
+          python3 scripts/test_build_vuln_index.py
 
       - name: 前端 lint（ESLint）
         run: npm run lint

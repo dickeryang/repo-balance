@@ -20,7 +20,7 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 
 if ! rustup target list --installed 2>/dev/null | grep -qx "$TARGET"; then
-  echo "错误: 未安装目标 $TARGET；请先运行: rustup target add $TARGET" >&2
+  echo "错误: 未安装目标 ${TARGET}；请先运行: rustup target add $TARGET" >&2
   exit 1
 fi
 

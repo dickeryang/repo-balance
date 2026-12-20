@@ -977,16 +977,43 @@ struct VulnIndexFileInfo {
     bytes: u64,
 }
 
+/// 公历某月的天数（含闰年规则）。
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
 /// 把 `YYYY-MM-DD`（UTC）或 Unix 秒字符串解析为 Unix 时间戳。
 fn parse_updated_timestamp(raw: &str) -> Option<u64> {
     if let Ok(secs) = raw.parse::<u64>() {
         return Some(secs);
     }
     let mut parts = raw.split('-');
-    let year: i64 = parts.next()?.parse().ok()?;
-    let month: u32 = parts.next()?.parse().ok()?;
-    let day: u32 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let year_raw = parts.next()?;
+    let month_raw = parts.next()?;
+    let day_raw = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    // 只接受严格的 YYYY-MM-DD，并校验真实日历日期（拒绝 2024-02-31 这类非法日期）。
+    if year_raw.len() != 4
+        || month_raw.len() != 2
+        || day_raw.len() != 2
+        || !year_raw.bytes().all(|b| b.is_ascii_digit())
+        || !month_raw.bytes().all(|b| b.is_ascii_digit())
+        || !day_raw.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let year: i64 = year_raw.parse().ok()?;
+    let month: u32 = month_raw.parse().ok()?;
+    let day: u32 = day_raw.parse().ok()?;
+    if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
         return None;
     }
     let days = days_from_civil(year, month, day);
@@ -2818,6 +2845,26 @@ mod tests {
         assert_eq!(parse_updated_timestamp("1970-01-01"), Some(0));
         assert_eq!(parse_updated_timestamp("1700000000"), Some(1_700_000_000));
         assert_eq!(parse_updated_timestamp("not-a-date"), None);
+        // 真实日历校验：非法日期 / 非严格格式一律拒绝。
+        let leap = parse_updated_timestamp("2024-02-29").unwrap();
+        assert_eq!(
+            parse_updated_timestamp("2024-03-01").unwrap() - leap,
+            86_400
+        );
+        for bad in [
+            "2024-02-31",
+            "2023-02-29",
+            "2024-04-31",
+            "2024-13-01",
+            "2024-00-10",
+            "2024-01-00",
+            "2024-1-01",
+            "24-01-01",
+            "+2024-01-01",
+            "2024-01-01-1",
+        ] {
+            assert_eq!(parse_updated_timestamp(bad), None, "{bad}");
+        }
     }
 
     /// 扫描载入优先级：用户导入有效时覆盖内置；损坏用户文件回退内置；均坏返回 None。

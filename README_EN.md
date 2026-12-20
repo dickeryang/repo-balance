@@ -128,9 +128,10 @@ cargo clippy --all-targets --workspace -- -D warnings
 # Rust tests
 cargo test --workspace
 
-# Example plugin build + ABI validation, Action comment script regression
+# Example plugin build + ABI validation, Action / advisory index script regression
 bash scripts/build-example-plugin.sh
 python3 scripts/test_action_comment.py
+python3 scripts/test_build_vuln_index.py
 
 # Frontend lint + unit tests + build
 cd ui && npm run lint && npm run test && npm run build

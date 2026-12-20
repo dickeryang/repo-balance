@@ -25,6 +25,7 @@ async function refresh() {
 }
 
 async function importPlugin() {
+  if (busy.value !== null) return
   busy.value = 'import'
   try {
     const info = await ipc.importPlugin()
@@ -39,6 +40,7 @@ async function importPlugin() {
 }
 
 async function togglePlugin(plugin: PluginInfo, enabled: boolean) {
+  if (busy.value !== null) return
   const key = `toggle:${plugin.fileName}`
   busy.value = key
   try {
@@ -58,6 +60,7 @@ async function togglePlugin(plugin: PluginInfo, enabled: boolean) {
 }
 
 async function removePlugin(plugin: PluginInfo) {
+  if (busy.value !== null) return
   try {
     await ElMessageBox.confirm(
       t('plugins.removeConfirm').replace('{name}', plugin.name),
@@ -71,6 +74,7 @@ async function removePlugin(plugin: PluginInfo) {
   } catch {
     return // 用户取消
   }
+  if (busy.value !== null) return
   busy.value = plugin.fileName
   try {
     await ipc.removePlugin(plugin.fileName)
@@ -110,10 +114,15 @@ onMounted(refresh)
     <p class="dim desc">{{ t('plugins.desc') }}</p>
 
     <div class="actions">
-      <el-button size="small" :loading="busy === 'import'" @click="importPlugin">
+      <el-button
+        size="small"
+        :loading="busy === 'import'"
+        :disabled="busy !== null"
+        @click="importPlugin"
+      >
         {{ t('plugins.import') }}
       </el-button>
-      <el-button size="small" plain :loading="loading" @click="refresh">
+      <el-button size="small" plain :loading="loading" :disabled="busy !== null" @click="refresh">
         {{ t('plugins.refresh') }}
       </el-button>
     </div>
@@ -134,6 +143,7 @@ onMounted(refresh)
           size="small"
           text
           :loading="busy === plugin.fileName"
+          :disabled="busy !== null"
           @click="removePlugin(plugin)"
         >
           {{ t('plugins.remove') }}
@@ -141,6 +151,7 @@ onMounted(refresh)
         <el-switch
           :model-value="plugin.enabled"
           :loading="busy === `toggle:${plugin.fileName}`"
+          :disabled="busy !== null"
           :title="t('plugins.toggle')"
           :aria-label="t('plugins.toggle')"
           @change="(value) => togglePlugin(plugin, Boolean(value))"

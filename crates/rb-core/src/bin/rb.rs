@@ -1139,10 +1139,10 @@ fn baseline_origin_note(baseline: &Baseline) -> String {
     let mut parts = Vec::new();
     if let Some(commit) = &baseline.commit {
         let short: String = commit.chars().take(7).collect();
-        parts.push(format!("commit `{short}`"));
+        parts.push(format!("commit `{}`", md_cell(&short)));
     }
     if let Some(branch) = &baseline.branch {
-        parts.push(format!("分支 `{branch}`"));
+        parts.push(format!("分支 `{}`", md_cell(branch)));
     }
     if parts.is_empty() {
         String::new()
@@ -1461,6 +1461,19 @@ mod tests {
         assert!(markdown.contains("accepted\\|id"), "{markdown}");
         assert!(markdown.contains("接受 \\| 换行 标题"), "{markdown}");
         assert!(!markdown.contains("接受 | 换行\n标题"), "{markdown}");
+    }
+
+    /// 基线来源字段（commit / branch）同样不得以反引号 / 换行 / 竖线破坏 Markdown。
+    #[test]
+    fn 基线来源字段转义防破坏Markdown() {
+        let mut base = baseline_for_diff(vec![], "abc`def1234567");
+        base.branch = Some("feat/`x`\n|y".into());
+        let head = baseline_for_diff(vec![], "head-sha-7654321");
+        let change = base.diff_baseline(&head);
+        let markdown = baseline_change_markdown(&base, &head, &change);
+        assert!(markdown.contains("commit `abc'def`"), "{markdown}");
+        assert!(markdown.contains("分支 `feat/'x' \\|y`"), "{markdown}");
+        assert!(!markdown.contains("feat/`x`\n|y"), "{markdown}");
     }
 
     /// `rb baseline diff` 参数解析：必填项、互斥输出与未知选项。

@@ -96,7 +96,7 @@
   - 基线格式保持 `schemaVersion = "1"`，新增可选来源字段 `commit` / `branch`（`--save-baseline` 自动记录 HEAD 与分支；旧基线缺字段按 `None` 兼容）；
   - 新增只读 `rb baseline diff --base <base.json> --head <head.json> [--json|--markdown]`：按 finding id 对齐得到本 PR 接受 / 移除的基线结论与各严重度计数，接受 Critical 在 Markdown 中高亮警告；不写文件、不扫描、不联网；
   - 官方 GitHub Action 新增 `baseline-base` 输入与 `baseline-changed` / `baseline-accepted-count` / `baseline-removed-count` / `baseline-accepted-critical-count` 输出；`pull_request` 事件启用 `baseline` 时自动从目标分支读取同路径基线（首次引入或读取失败提示跳过），调用 `rb baseline diff --json`，PR 评论新增「🔄 基线变更（本 PR 评审）」分组；旧 CLI 告警跳过、不影响扫描门禁；
-  - 验收：基线变更（接受 / 移除 / 同 id 无变更）与来源字段有单测；CLI JSON / Markdown 输出与参数解析有单测；Action 评论脚本 8 个回归用例通过；README / README_EN / [`ci-integration.md`](ci-integration.md) 同步。
+  - 验收：基线变更（接受 / 移除 / 同 id 无变更）与来源字段有单测；CLI JSON / Markdown 输出与参数解析有单测；Action 评论脚本 9 个回归用例通过（含分块响应解析）；README / README_EN / [`ci-integration.md`](ci-integration.md) 同步。
 
 ### 明确不做（本期范围外）
 
@@ -110,7 +110,7 @@
 - [x] `cargo fmt --all -- --check`、`cargo clippy --all-targets --workspace`（零 warning）、`cargo test --workspace`、前端 lint + Vitest + build 全绿，CI 自身体检零 Critical；
 - [x] 新增用例：示例插件校验与启停、漏洞索引随包 / 缺省 / 损坏回退 / 导入覆盖、基线 diff 三类结果与退出码、基线变更（接受 / 移除 / 同 id 无变更）与来源字段兼容、`rb baseline diff` JSON / Markdown / 参数解析、Action 评论新增 / 已消除分组与基线变更分组 / 注入转义；
 - [x] 文档同步：README / README_EN / roadmap / CHANGELOG / SECURITY / `plugins.md` / `ci-integration.md` / `distribution.md`（新增索引资产验收项）；
-- [ ] 发布前至少一轮全量一致性审查（沿用 v0.5 的多轮审查口径），`scripts/release-notes.sh` 可从 CHANGELOG 0.6.0 小节提取正文。
+- [x] 发布前全量一致性审查已完成（2026-12-20 第七轮：漏洞索引严重度解析 / Bash 3.2 多字节变量 / Action 基线输出与跨平台 / 评论 API 分块响应 / 基线来源转义 / 更新日期校验 / 插件操作互斥，详见 CHANGELOG）；`scripts/release-notes.sh` 已验证可从 CHANGELOG 0.6.0 小节提取正文（发布时把 `[未发布]` 重命名为 `[0.6.0] - YYYY-MM-DD`）。
 
 ### 风险与应对
 

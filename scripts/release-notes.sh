@@ -41,13 +41,15 @@ BODY="$(printf '%s\n' "$BODY" | grep -v -E '^\[[^]]+\]:[[:space:]]*https?://' ||
 # 去尾部空行（保留内部空行）
 BODY="$(printf '%s\n' "$BODY" | sed -e 's/[[:space:]]*$//' | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}')"
 
-if [[ -z "${BODY//[[:space:]]/}" ]]; then
+# 注意：不能用 `${BODY//[[:space:]]/}` 判空——macOS 自带 Bash 3.2 在 17 KB
+# 多字节文本上做模式替换会卡死（实测 >120s）；用 grep 线性扫描。
+if ! grep -q '[^[:space:]]' <<< "$BODY"; then
   die "CHANGELOG 中没有 $VERSION 的小节（请先补写发布说明）"
 fi
 
 if [[ -n "$OUT" ]]; then
   printf '%s\n' "$BODY" > "$OUT"
-  echo "[release-notes] 已写入 ${OUT}（$VERSION）" >&2
+  echo "[release-notes] 已写入 ${OUT}（${VERSION}）" >&2
 else
   printf '%s\n' "$BODY"
 fi

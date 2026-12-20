@@ -41,7 +41,7 @@ fi
 cd "$DEMO"
 BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 if [ "$BRANCH" != "main" ]; then
-  die "当前分支为 $BRANCH，预期 main；请先切换"
+  die "当前分支为 ${BRANCH}，预期 main；请先切换"
 fi
 if [ -z "$(git config user.name || true)" ]; then
   git config user.name "repo-balance-demo"
@@ -70,7 +70,7 @@ if git cat-file -e HEAD:big.bin 2>/dev/null; then
   if [ -f big.bin ]; then
     SIZE="$(wc -c < big.bin | tr -d ' ')"
     if [ "$SIZE" != "5242880" ]; then
-      die "big.bin 字节数为 $SIZE，预期 5242880，形态不符"
+      die "big.bin 字节数为 ${SIZE}，预期 5242880，形态不符"
     fi
   else
     info "提示：big.bin 仅存在于历史、工作区已移除（Critical 演示形态）"

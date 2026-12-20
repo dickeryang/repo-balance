@@ -46,6 +46,14 @@
 
 ### 修复
 
+- **发布前全量一致性审查修复·第七轮（2026-12-20）**：
+  - **离线索引严重度解析与合并**：`scripts/build-vuln-index.sh` 原 CVSS 回退判断 `"/CVSS:" in score` 匹配不到标准 `CVSS:3.1/...` 向量且取末段不是分值 → 现支持数字分、CVSS v3.x / v2 向量按规范计算基础分（v4 不猜测、留空回落 Warning），`database_specific` / `ecosystem_specific` 统一大小写并补 `MEDIUM`，同一公告多 affected 合并按 `缺失 < info < warning < critical` 取更严重等级；新增 `scripts/test_build_vuln_index.py` 用本地 `file://` OSV 归档夹具离线回归映射 / 区间 / 排序 / 确定性 gzip，并接入 CI；
+  - **macOS 自带 Bash 3.2 多字节变量名崩溃与发布说明卡死**：`$VAR` 紧跟全角标点被解析成非法变量名，`set -u` 下报 `unbound variable` 且错误文案乱码 → `scripts/build-vuln-index.sh` / `scripts/release-notes.sh` / `scripts/build-example-plugin.sh` / `scripts/build-demo-fixture.sh` 与 `action.yml` 全部改为 `${VAR}` 写法；`release-notes.sh` 的 `${BODY//[[:space:]]/}` 判空在 0.6.0 大段多字节正文上于 Bash 3.2 卡死（>120s）→ 改用 `grep -q '[^[:space:]]'` 线性扫描；
+  - **Action PR 基线对比输出与跨平台**：解析 `baseline-diff.json` 改为捕获失败、先校验再写输出（解析 / 读取失败仅告警且 `baseline-*` 保持为空，不再静默输出 `0/false`；跳过对比时也不写伪计数，与文档「仅在可对比时输出」一致）；目标分支读取优先使用 `base.sha`（原优先 `base_ref` 与文档不符）；Windows 下 `RUNNER_TEMP` 先归一化为正斜杠，避免临时基线路径失效；
+  - **PR 评论 API 分块响应**：`scripts/action-comment.py` 的 `api_request` 依赖 `HTTPResponse.length`，GitHub 分块响应（chunked）时为 `None` 被当成空响应，GET 评论列表返回 `{}` → 找不到既有评论而重复发表；现完整读取响应体再解析 JSON，回归用例增至 9 个；
+  - **基线来源字段 Markdown 转义**：`rb baseline diff --markdown` / PR 评论中手工编辑或含反引号的 `commit` / `branch` 原样插入 code span 会破坏 Markdown → 统一经 `md_cell` 转义并补用例；
+  - **漏洞库更新时间校验**：桌面端 `parse_updated_timestamp` 原先只检查 `1..=31` 接受 `2024-02-31` 等不存在的日期 → 现按公历（含闰年）校验并只接受严格 `YYYY-MM-DD`，补非法日期用例；
+  - **插件启停操作互斥**：`PluginPanel.vue` 导入 / 启停 / 移除仅按各自 busy key 禁用按钮，并发操作会互相覆盖 busy 状态 → 任一操作进行中禁用全部操作按钮并在处理器加守卫，避免重复提交与竞态。
 - **发布前全面审查修复·第六轮（2026-12-16）**：
   - **前端取消 / 重置竞态**：`cancelScan` 在 `start_scan` 代际号返回前点击会丢失取消 → 记录取消意图，代际号到达后立即补发；`resetToConnect` / `switchRepo` 原先只清前端状态不取消后端，且立即注销监听 → 现在会取消当前代际（或让在途启动收尾后补发取消），下一次启动先等待在途启动 / 取消落地；批量被重置中止时当前项按「跳过」而非「失败」处理；移除后端并不发送的 `scan-cancelled` 死监听；`loadConfig` 同样把 `<= 0` 阈值归一化回默认
   - **扫描事件携带后端代际号**：`scan-progress` / `scan-done` / `scan-error` 载荷统一附带 `generation`（完成 / 失败为 `{ generation, report | error }`），前端在启动返回代际前按代际暂存、返回后只应用匹配本轮的事件，被取消或被新扫描取代的旧轮迟到 `scan-done` / `scan-error` / 进度事件不再污染新一轮状态

@@ -289,7 +289,8 @@ jobs:
   同路径基线（`baseline-base` 可显式指定；否则执行一次 `git fetch` 后 `git show`，
   首次引入基线 / 读取失败仅提示并跳过），调用 `rb baseline diff --json`，把结果写入
   评论的「🔄 基线变更（本 PR 评审）」分组（接受 / 移除分组展示，接受 Critical 单独警告）
-  与 `baseline-*` 输出；需要 CLI 支持 `rb baseline diff`，旧 CLI 会告警并跳过该分组
+  与 `baseline-*` 输出（仅在可对比时写出；跳过或解析失败时输出为空并给出提示 / 告警，不影响扫描门禁）；
+  需要 CLI 支持 `rb baseline diff`，旧 CLI 会告警并跳过该分组
   （不影响扫描门禁）；该 `git fetch` 只发生在 CI 侧，应用运行时仍零网络；
 - **CLI 产物**：action 下载对应平台的 Release 资产
   `repo-balance-cli-darwin-universal.tar.gz` / `repo-balance-cli-linux-x64.tar.gz` /

@@ -98,10 +98,10 @@ while [[ $# -gt 0 ]]; do
       [[ $# -eq 0 ]] || die "多余的参数: $*"
       ;;
     -*)
-      die "未知选项: $1（使用 --help 查看用法）"
+      die "未知选项: ${1}（使用 --help 查看用法）"
       ;;
     *)
-      [[ "$OUT_SET" -eq 0 ]] || die "只能指定一个输出路径（多余的参数: $1）"
+      [[ "$OUT_SET" -eq 0 ]] || die "只能指定一个输出路径（多余的参数: ${1}）"
       OUT="$1"
       OUT_SET=1
       shift
@@ -143,7 +143,7 @@ IFS=',' read -r -a REQUESTED <<< "$ECOSYSTEMS_ARG"
 SELECTED=()
 for req in "${REQUESTED[@]}"; do
   [[ -z "$req" ]] && continue
-  norm="$(normalize_eco "$req")" || die "不支持的生态: $req（可选: npm,pypi,go,cargo,maven）"
+  norm="$(normalize_eco "$req")" || die "不支持的生态: ${req}（可选: npm,pypi,go,cargo,maven）"
   SELECTED+=("$norm")
 done
 ECOSYSTEMS=()
@@ -168,7 +168,7 @@ for eco in "${ECOSYSTEMS[@]}"; do
 done
 
 # 元数据只允许单 token（避免破坏首行注释格式）。
-[[ "$VERSION" =~ ^[A-Za-z0-9._+-]+$ ]] || die "非法的版本号: $VERSION（仅允许字母数字 . _ + -）"
+[[ "$VERSION" =~ ^[A-Za-z0-9._+-]+$ ]] || die "非法的版本号: ${VERSION}（仅允许字母数字 . _ + -）"
 if [[ -z "$UPDATED" && -n "${SOURCE_DATE_EPOCH:-}" ]]; then
   UPDATED="$(python3 - "$SOURCE_DATE_EPOCH" <<'PY'
 import datetime, sys
@@ -203,6 +203,7 @@ import gzip
 import glob
 import io
 import json
+import math
 import os
 import sys
 
@@ -216,36 +217,131 @@ ECO_MAP = {
     "crates.io": "cargo",
     "Maven": "maven",
 }
-# OSV severity（database_specific.severity）→ 仓衡 Severity
+# OSV severity（database_specific / ecosystem_specific）→ 仓衡 Severity
 SEV_MAP = {
     "CRITICAL": "critical",
     "HIGH": "critical",
     "MODERATE": "warning",
+    "MEDIUM": "warning",
     "LOW": "info",
 }
+SEV_RANK = {"info": 1, "warning": 2, "critical": 3}
 
-records = {}
+
+def cvss3_base_score(metrics):
+    """按 CVSS v3.x 规范由向量指标计算基础分（缺指标返回 None）。"""
+    try:
+        av = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.2}[metrics["AV"]]
+        ac = {"L": 0.77, "H": 0.44}[metrics["AC"]]
+        ui = {"N": 0.85, "R": 0.62}[metrics["UI"]]
+        scope_changed = metrics["S"] == "C"
+        pr = {
+            "N": 0.85,
+            "L": 0.68 if scope_changed else 0.62,
+            "H": 0.5 if scope_changed else 0.27,
+        }[metrics["PR"]]
+        w = {"H": 0.56, "L": 0.22, "N": 0.0}
+        c, i, a = w[metrics["C"]], w[metrics["I"]], w[metrics["A"]]
+    except KeyError:
+        return None
+    iss = 1 - (1 - c) * (1 - i) * (1 - a)
+    if scope_changed:
+        impact = 7.52 * (iss - 0.029) - 3.25 * (iss - 0.02) ** 15
+    else:
+        impact = 6.42 * iss
+    if impact <= 0:
+        return 0.0
+    exploitability = 8.22 * av * ac * pr * ui
+    raw = min((1.08 if scope_changed else 1.0) * (impact + exploitability), 10.0)
+    # Roundup：向上取整到一位小数（先校正浮点误差）
+    return math.ceil(round(raw * 10, 9)) / 10
+
+
+def cvss2_base_score(metrics):
+    """按 CVSS v2 规范由向量指标计算基础分（缺指标返回 None）。"""
+    try:
+        av = {"L": 0.395, "A": 0.646, "N": 1.0}[metrics["AV"]]
+        ac = {"H": 0.35, "M": 0.61, "L": 0.71}[metrics["AC"]]
+        au = {"M": 0.45, "S": 0.56, "N": 0.704}[metrics["AU"]]
+        w = {"N": 0.0, "P": 0.275, "C": 0.660}
+        c, i, a = w[metrics["C"]], w[metrics["I"]], w[metrics["A"]]
+    except KeyError:
+        return None
+    impact = 10.41 * (1 - (1 - c) * (1 - i) * (1 - a))
+    exploitability = 20 * av * ac * au
+    factor = 0.0 if impact == 0 else 1.176
+    return round(max(0.0, (0.6 * impact + 0.4 * exploitability - 1.5) * factor), 1)
+
+
+def cvss_score(text):
+    """解析 OSV severity.score 为 0~10 基础分：数字、CVSS v3.x 向量或 v2 向量。"""
+    if isinstance(text, bool):
+        return None
+    if isinstance(text, (int, float)):
+        score = float(text)
+        return score if 0.0 <= score <= 10.0 else None
+    if not isinstance(text, str):
+        return None
+    text = text.strip()
+    if not text:
+        return None
+    try:
+        score = float(text)
+    except ValueError:
+        score = None
+    if score is not None:
+        return score if 0.0 <= score <= 10.0 else None
+    parts = text.upper().split("/")
+    metrics = {}
+    for part in parts:
+        if ":" in part:
+            key, value = part.split(":", 1)
+            if key:
+                metrics[key] = value
+    head = parts[0]
+    if head.startswith("CVSS:4"):
+        return None  # CVSS v4 向量不作粗分猜测，交给默认回落
+    if head.startswith("CVSS:3") or ("AV" in metrics and "PR" in metrics):
+        return cvss3_base_score(metrics)
+    if head.startswith("CVSS:2") or ("AV" in metrics and "AU" in metrics):
+        return cvss2_base_score(metrics)
+    return None
+
 
 def sev_of(adv, affected):
-    """严重程度取值顺序：affected.database_specific → 顶层 database_specific → 默认。"""
-    for scope in (affected.get("database_specific") or {}, adv.get("database_specific") or {}):
-        s = (scope or {}).get("severity")
-        if s in SEV_MAP:
-            return SEV_MAP[s]
-    # 无显式等级时按 CVSS 分数粗分（>=7 critical，>=4 warning）
+    """严重程度取值顺序：affected.database_specific / ecosystem_specific →
+    顶层 database_specific / ecosystem_specific → CVSS 基础分粗分 → 默认。"""
+    scopes = (
+        affected.get("database_specific") or {},
+        affected.get("ecosystem_specific") or {},
+        adv.get("database_specific") or {},
+        adv.get("ecosystem_specific") or {},
+    )
+    for scope in scopes:
+        raw = (scope or {}).get("severity")
+        if isinstance(raw, str) and raw.strip().upper() in SEV_MAP:
+            return SEV_MAP[raw.strip().upper()]
+    # 无显式等级时按 CVSS 基础分粗分（>=7 critical，>=4 warning）
+    best = None
     for item in adv.get("severity") or []:
-        score = item.get("score", "")
-        if "/CVSS:" in score:
-            try:
-                base = float(score.split("/")[-1].split("/")[0])
-            except (ValueError, IndexError):
-                continue
-            if base >= 7.0:
-                return "critical"
-            if base >= 4.0:
-                return "warning"
-            return "info"
-    return None
+        if not isinstance(item, dict):
+            continue
+        base = cvss_score(item.get("score", ""))
+        if base is None:
+            continue
+        if base >= 7.0:
+            level = "critical"
+        elif base >= 4.0:
+            level = "warning"
+        else:
+            level = "info"
+        if best is None or SEV_RANK[level] > SEV_RANK[best]:
+            best = level
+        if best == "critical":
+            break
+    return best
+
+records = {}
 
 # 固定遍历顺序：即使不同文件系统的 os.listdir 顺序不同也不影响结果。
 for eco_dir in sorted(os.listdir(tmp)):
@@ -308,10 +404,10 @@ for eco_dir in sorted(os.listdir(tmp)):
             for r in ranges:
                 if r not in rec["ranges"]:
                     rec["ranges"].append(r)
-            # 同一公告跨多个 affected 时取更严重的等级
+            # 同一公告跨多个 affected 时取更严重的等级（缺失 < info < warning < critical）
             s = sev_of(adv, affected)
-            if s == "critical":
-                rec["sev"] = "critical"
+            if SEV_RANK.get(s, 0) > SEV_RANK.get(rec.get("sev"), 0):
+                rec["sev"] = s
 
 rows = [records[k] for k in sorted(records)]
 header = (

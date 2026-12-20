@@ -126,9 +126,10 @@ cargo clippy --all-targets --workspace -- -D warnings
 # Rust 测试
 cargo test --workspace
 
-# 示例插件构建 + ABI 校验，Action 评论脚本回归
+# 示例插件构建 + ABI 校验，Action / 漏洞库脚本回归
 bash scripts/build-example-plugin.sh
 python3 scripts/test_action_comment.py
+python3 scripts/test_build_vuln_index.py
 
 # 前端 lint + 单测 + 构建
 cd ui && npm run lint && npm run test && npm run build

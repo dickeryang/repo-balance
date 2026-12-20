@@ -207,7 +207,13 @@ def truncate_body(full: str, limit: int = MAX_BODY_CHARS) -> str:
     return cut[:nl] if nl > 0 else cut
 
 
-def api_request(method: str, url: str, token: str, payload: dict | None = None) -> dict:
+def api_request(method: str, url: str, token: str, payload: dict | None = None) -> object:
+    """调用 GitHub API 并解析 JSON 响应（GET 返回列表，其余通常返回对象）。
+
+    读取响应体后再解析：不能依赖 `HTTPResponse.length`，分块传输（chunked）时
+    该值为 None，会误把合法响应当成空对象（例如 GET 评论列表返回 `{}`，导致
+    找不到既有评论而重复发表）。
+    """
     body = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(url, data=body, method=method)
     req.add_header("Authorization", f"Bearer {token}")
@@ -216,7 +222,8 @@ def api_request(method: str, url: str, token: str, payload: dict | None = None) 
     req.add_header("User-Agent", "repobalance-action")
     req.add_header("Content-Type", "application/json")
     with urllib.request.urlopen(req) as resp:
-        return json.load(resp) if resp.length else {}
+        raw = resp.read()
+    return json.loads(raw.decode("utf-8")) if raw else {}
 
 
 def upsert_comment(repo: str, pr_number: int, token: str, body: str) -> None:

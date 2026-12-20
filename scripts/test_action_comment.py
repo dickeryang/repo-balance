@@ -8,8 +8,10 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _SCRIPT = Path(__file__).with_name("action-comment.py")
 _spec = importlib.util.spec_from_file_location("action_comment", _SCRIPT)
@@ -253,6 +255,35 @@ class ActionCommentTest(unittest.TestCase):
         for line in body.splitlines():
             if line.startswith("| ") and line != "| 严重度 | 问题 |":
                 self.assertEqual(line.count(" | "), 1, line)
+
+    def test_分块响应也能解析json(self) -> None:
+        class FakeResponse:
+            length = None  # 分块传输时 HTTPResponse 的 length 为 None
+
+            def __init__(self, raw: bytes) -> None:
+                self._raw = raw
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        payload = [{"id": 7, "body": action_comment.MARKER}]
+        fake = FakeResponse(json.dumps(payload).encode("utf-8"))
+        with mock.patch.object(
+            action_comment.urllib.request, "urlopen", return_value=fake
+        ) as urlopen:
+            result = action_comment.api_request(
+                "GET", "https://api.github.com/repos/o/r/issues/1/comments", "tok"
+            )
+        self.assertEqual(result, payload)
+        req = urlopen.call_args[0][0]
+        self.assertEqual(req.get_method(), "GET")
+        self.assertEqual(req.get_header("Authorization"), "Bearer tok")
 
     def test_超长正文按行边界截断(self) -> None:
         full = "line-one\nline-two\nline-three\n"

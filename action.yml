@@ -95,7 +95,7 @@ runs:
           macOS)  asset="repo-balance-cli-darwin-universal.tar.gz"; bin="rb" ;;
           Linux)  asset="repo-balance-cli-linux-x64.tar.gz";        bin="rb" ;;
           Windows) asset="repo-balance-cli-windows-x64.tar.gz";     bin="rb.exe" ;;
-          *) echo "::error::不支持的 runner: $RUNNER_OS（支持 macOS / Linux / Windows x64）"; exit 1 ;;
+          *) echo "::error::不支持的 runner: ${RUNNER_OS}（支持 macOS / Linux / Windows x64）"; exit 1 ;;
         esac
         if [[ "$RB_VERSION" == "latest" ]]; then
           url="https://github.com/dickeryang/repo-balance/releases/latest/download/$asset"
@@ -150,7 +150,7 @@ runs:
         fi
         "$RB_BIN" scan "$RB_PATH" --json "${args[@]}" > "$report" || code=$?
         if [[ "$code" -ne 0 && "$code" -ne 2 ]]; then
-          echo "::error::rb 体检运行出错（退出码 $code：仓库无法打开 / 参数非法 / 基线文件不可读等），详见上方日志"
+          echo "::error::rb 体检运行出错（退出码 ${code}：仓库无法打开 / 参数非法 / 基线文件不可读等），详见上方日志"
           exit 1
         fi
         # 结果直接写入 GITHUB_OUTPUT 文件（不经 eval，避免引号与换行陷阱）
@@ -214,44 +214,33 @@ runs:
         RB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
       run: |
         set -euo pipefail
-        accepted=0
-        removed=0
-        accepted_critical=0
-        changed=false
-        emit_outputs() {
-          {
-            echo "accepted_count=$accepted"
-            echo "removed_count=$removed"
-            echo "accepted_critical_count=$accepted_critical"
-            echo "changed=$changed"
-          } >> "$GITHUB_OUTPUT"
-        }
-        trap emit_outputs EXIT
         rm -f baseline-diff.json
         if [[ ! -x "$RB_BIN" ]]; then
           exit 0
         fi
         baseline="${RB_BASELINE#./}"
         if [[ ! -f "$baseline" ]]; then
-          echo "::warning::基线文件 $RB_BASELINE 不存在，跳过基线变更对比"
+          echo "::warning::基线文件 ${RB_BASELINE} 不存在，跳过基线变更对比"
           exit 0
         fi
         base=""
         if [[ -n "$RB_BASELINE_BASE" ]]; then
           base="$RB_BASELINE_BASE"
           if [[ ! -f "$base" ]]; then
-            echo "::warning::baseline-base 指定的文件不存在: $base，跳过基线变更对比"
+            echo "::warning::baseline-base 指定的文件不存在: ${base}，跳过基线变更对比"
             exit 0
           fi
         elif [[ -n "$RB_BASE_REF" || -n "$RB_BASE_SHA" ]]; then
-          ref="${RB_BASE_REF:-$RB_BASE_SHA}"
-          base="$RUNNER_TEMP/repobalance-base-baseline.json"
+          # 优先精确的 PR base SHA；RUNNER_TEMP 在 Windows 是反斜杠路径，需先归一化
+          ref="${RB_BASE_SHA:-$RB_BASE_REF}"
+          temp_dir="${RUNNER_TEMP//\\//}"
+          base="$temp_dir/repobalance-base-baseline.json"
           if git fetch --depth=1 origin "$ref" >/dev/null 2>&1 \
             && git show "FETCH_HEAD:$baseline" > "$base" 2>/dev/null; then
             :
           else
             rm -f "$base"
-            echo "::notice::目标分支没有可读取的 $baseline（首次引入基线或读取失败），跳过基线变更对比"
+            echo "::notice::目标分支没有可读取的 ${baseline}（首次引入基线或读取失败），跳过基线变更对比"
             exit 0
           fi
         else
@@ -267,6 +256,41 @@ runs:
           echo "::warning::基线变更对比失败（基线文件无效？），跳过"
           exit 0
         fi
+        # 先完整解析并校验结果：解析失败时告警跳过，baseline-* 输出保持为空
+        # （未可比 / 失败时不写出 0/false 伪计数，与文档口径一致）。
+        if ! parsed="$(python3 -c '
+        import json, sys
+
+        try:
+            with open(sys.argv[1], encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as exc:
+            sys.exit("无法读取基线变更结果: " + str(exc))
+        if not isinstance(data, dict):
+            sys.exit("基线变更结果不是 JSON 对象")
+
+        def count(key):
+            value = data.get(key, 0)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                sys.exit("基线变更结果字段 " + key + " 非法: " + repr(value))
+            return value
+
+        accepted = count("acceptedCount")
+        removed = count("removedCount")
+        critical = count("acceptedCriticalCount")
+        print("accepted=" + str(accepted))
+        print("removed=" + str(removed))
+        print("accepted_critical=" + str(critical))
+        print("changed=" + ("true" if accepted or removed else "false"))
+        ' baseline-diff.json)"; then
+          rm -f baseline-diff.json
+          echo "::warning::基线变更对比结果解析失败，跳过并保持 baseline-* 输出为空"
+          exit 0
+        fi
+        accepted=""
+        removed=""
+        accepted_critical=""
+        changed=""
         while IFS= read -r line; do
           case "$line" in
             accepted=*) accepted="${line#*=}" ;;
@@ -274,18 +298,13 @@ runs:
             accepted_critical=*) accepted_critical="${line#*=}" ;;
             changed=*) changed="${line#*=}" ;;
           esac
-        done < <(python3 -c '
-        import json, sys
-        data = json.load(open(sys.argv[1], encoding="utf-8"))
-        accepted = int(data.get("acceptedCount", 0))
-        removed = int(data.get("removedCount", 0))
-        critical = int(data.get("acceptedCriticalCount", 0))
-        changed = "true" if accepted or removed else "false"
-        print("accepted=" + str(accepted))
-        print("removed=" + str(removed))
-        print("accepted_critical=" + str(critical))
-        print("changed=" + changed)
-        ' baseline-diff.json)
+        done <<< "$parsed"
+        {
+          echo "accepted_count=${accepted}"
+          echo "removed_count=${removed}"
+          echo "accepted_critical_count=${accepted_critical}"
+          echo "changed=${changed}"
+        } >> "$GITHUB_OUTPUT"
 
     - name: 上传 JSON 报告
       if: ${{ always() && inputs.report-artifact != '' }}

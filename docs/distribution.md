@@ -251,6 +251,11 @@ bash scripts/build-vuln-index.sh vuln-index.jsonl.gz \
 
 索引行按 `(生态, 包名小写, 公告 id)` 排序、区间排序、去掉空字段；相同输入与参数产出
 完全相同的字节。脚本需 `curl` / `unzip` / `python3`（GitHub `ubuntu-latest` 自带）。
+严重度优先取 `affected` / 公告的 `database_specific.severity`（或 `ecosystem_specific`，
+支持 `CRITICAL` / `HIGH` / `MODERATE` / `MEDIUM` / `LOW`），缺失时回退 CVSS 基础分
+（数字分或 v3.x / v2 向量；`>=7` → Critical，`>=4` → Warning，否则 Info；v4 向量留空
+由运行时回落 Warning）；同一公告多个 `affected` 合并时取更严重等级。回归测试：
+`python3 scripts/test_build_vuln_index.py`（本地 `file://` 归档夹具，不联网）。
 
 ### 随包与发现
 
