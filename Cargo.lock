@@ -3563,7 +3563,7 @@ dependencies = [
 
 [[package]]
 name = "rb-app"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "flate2",
  "rb-core",
@@ -3582,7 +3582,7 @@ dependencies = [
 
 [[package]]
 name = "rb-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "flate2",
  "git2",

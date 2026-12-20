@@ -58,21 +58,21 @@
 
 ### 关键缺口
 
-1. ✅ **已关闭（v0.6.0 开发完成）**：离线漏洞库索引随安装包与三平台 CLI 产物分发（发布流水线构建阶段生成，运行时零网络）；设置页显示内置基线版本 / 条目数 / 更新时间并保留用户导入覆盖入口。
+1. ✅ **已关闭（v0.5.1 开发完成）**：离线漏洞库索引随安装包与三平台 CLI 产物分发（发布流水线构建阶段生成，运行时零网络）；设置页显示内置基线版本 / 条目数 / 更新时间并保留用户导入覆盖入口。
 2. 包管理器清单只到「生成 + 附到 Release」：推送到 brew tap / Scoop bucket / winget-pkgs 需要各自仓库与凭证，由维护者按 [`distribution.md`](distribution.md) 提 PR。macOS 公证 / Windows 代码签名证书用户明确暂不考虑（2026-12-12），不列为当前缺口。
 
 ---
 
-## 〇·一、下一版本 v0.6.0 规划（2026-12-20）
+## 〇·一、v0.5.1 版本范围（2026-12-20 发布）
 
 **版本主题：插件生态收口 + 离线漏洞库随包 + 报告基线（Report as Code 基础）。**
 **周期：4~6 周。目标：把 v0.5 的「单机体检 + 零散自动化」推进到「可扩展插件 + 开箱离线漏洞检测 + 团队 CI 基线门禁」。**
 
-### 已完成、随 v0.6.0 发布
+### 已完成、随 v0.5.1 发布
 
 - [x] **WASM 检查器插件（沙箱 ABI v1）**（2026-12-15 落地，见长期规划与 [`plugins.md`](plugins.md)）：wasmi 零宿主导入沙箱、CLI `--plugin` / `rb plugin`、桌面端导入 / 列表 / 移除。
-  - v0.6.0 稳定性收口已完成：ABI v1 冻结不改；补最小示例插件 `examples/plugins/todo-scan/` 及 `scripts/build-example-plugin.sh` 构建 / 校验脚本，示例插件用 `rb plugin` 的校验进 CI 回归。
-- [x] **v0.5.0 发布后补齐（2026-12-16 已合入 master，随 v0.6.0 发布）**：`cancel_scan` 代际 CAS、未扫描内容披露 `contentSkipped`、PDF 雷达图标签溢出修复、桌面发布流水线补建 CLI 二进制（v0.5.0 tag 缺少 `rb` 构建步骤，CLI 资产自下一版 Release 起才齐备）、`action.yml` 的 `args` 改用 `shlex` 解析、文档一致性修正；逐条见 CHANGELOG「未发布」。v0.5.0 tag 与已发布资产不可变，以上问题只能以 v0.6.0 发布补齐。
+  - v0.5.1 稳定性收口已完成：ABI v1 冻结不改；补最小示例插件 `examples/plugins/todo-scan/` 及 `scripts/build-example-plugin.sh` 构建 / 校验脚本，示例插件用 `rb plugin` 的校验进 CI 回归。
+- [x] **v0.5.0 发布后补齐（2026-12-16 已合入 master，随 v0.5.1 发布）**：`cancel_scan` 代际 CAS、未扫描内容披露 `contentSkipped`、PDF 雷达图标签溢出修复、桌面发布流水线补建 CLI 二进制（v0.5.0 tag 缺少 `rb` 构建步骤，CLI 资产自下一版 Release 起才齐备）、`action.yml` 的 `args` 改用 `shlex` 解析、文档一致性修正；逐条见 CHANGELOG 0.5.1 小节。v0.5.0 tag 与已发布资产不可变，以上问题只能以 v0.5.1 发布补齐。
 - [x] **插件启停开关（桌面端）**：设置页每个插件可启用 / 停用（本机偏好 `plugin-preferences.json`，不删插件文件）；停用插件不加载、不校验、不参与扫描、不计入维度覆盖度；移除插件清理偏好；CLI 行为不变（显式 `--plugin` 才加载）。
 
 ### 交付项（按优先级，均已完成）
@@ -110,7 +110,7 @@
 - [x] `cargo fmt --all -- --check`、`cargo clippy --all-targets --workspace`（零 warning）、`cargo test --workspace`、前端 lint + Vitest + build 全绿，CI 自身体检零 Critical；
 - [x] 新增用例：示例插件校验与启停、漏洞索引随包 / 缺省 / 损坏回退 / 导入覆盖、基线 diff 三类结果与退出码、基线变更（接受 / 移除 / 同 id 无变更）与来源字段兼容、`rb baseline diff` JSON / Markdown / 参数解析、Action 评论新增 / 已消除分组与基线变更分组 / 注入转义；
 - [x] 文档同步：README / README_EN / roadmap / CHANGELOG / SECURITY / `plugins.md` / `ci-integration.md` / `distribution.md`（新增索引资产验收项）；
-- [x] 发布前全量一致性审查已完成（2026-12-20 第七轮：漏洞索引严重度解析 / Bash 3.2 多字节变量 / Action 基线输出与跨平台 / 评论 API 分块响应 / 基线来源转义 / 更新日期校验 / 插件操作互斥，详见 CHANGELOG）；`scripts/release-notes.sh` 已验证可从 CHANGELOG 0.6.0 小节提取正文（发布时把 `[未发布]` 重命名为 `[0.6.0] - YYYY-MM-DD`）。
+- [x] 发布前全量一致性审查已完成（2026-12-20 第七轮：漏洞索引严重度解析 / Bash 3.2 多字节变量 / Action 基线输出与跨平台 / 评论 API 分块响应 / 基线来源转义 / 更新日期校验 / 插件操作互斥，详见 CHANGELOG）；`scripts/release-notes.sh` 已验证可从 CHANGELOG 0.5.1 小节提取正文（`[未发布]` 已定版为 `[0.5.1] - 2026-12-20`；另修复 CI 浅克隆超大提交误报与依赖安全公告、收束 Dependabot 待处理 PR，详见 CHANGELOG 0.5.1 小节）。
 
 ### 风险与应对
 
@@ -225,7 +225,7 @@
   - 试算返回被忽略文件数 / 占比 / 字节总数（精确值，非采样外推）与最多 20 条路径样本，超出时如实标注「仅显示前 20 个」；
   - 静态检查「写了却不会生效」的三类规则：空模式（`/`、`!`）、反斜杠分隔、规则重复；**只提示不阻止保存**（注释与中间态是用户的自由）；
   - CLI `rb ignore <path>` 同口径只读校验，存在可疑规则时退出码 1，可放进 CI / pre-commit；
-  - 语法与口径见 [`ignore-rules.md`](ignore-rules.md)；这是 GUI 唯一写入被检查仓库的操作（v0.6.0 起 CLI 另有显式 `--save-baseline` 原子写基线文件，README / SECURITY 已如实标注两处可选写入）。
+  - 语法与口径见 [`ignore-rules.md`](ignore-rules.md)；这是 GUI 唯一写入被检查仓库的操作（v0.5.1 起 CLI 另有显式 `--save-baseline` 原子写基线文件，README / SECURITY 已如实标注两处可选写入）。
 - [x] **分发渠道扩展** ✅ 已于 2026-10-30 落地
   - 应用内更新（`tauri-plugin-updater`）：设置页手动检查 → 展示版本说明与下载进度 → 安装后重启；
     minisign 验签（公钥内置），发布流水线按私钥产出 `.sig` 与 `latest.json`；
@@ -261,9 +261,9 @@
   - composite action（`action.yml`）：下载 Release 内预编译 CLI → 本地体检 → Critical 使任务失败 → 可选 PR 原位评论（稳定标记，重复运行只编辑同一条）；
   - **刻意未用 docker action**（与原规划不同，理由如实记录）：复用 Release 的 CLI 产物免去每次运行的容器内 Rust 编译（分钟级 → 秒级），也不需要维护镜像仓库；打包流水线新增三平台 CLI 产物（darwin-universal / linux-x64 / windows-x64，Linux 要求 glibc ≥ 2.35）；
   - 单次扫描两用：`--json` 模式同样以退出码 2 反映 Critical，报告与门禁不扫两遍；输出 `total-score` / `critical-count` / `conclusion` 供自定义门禁；
-  - v0.6.0 扩展：`baseline` 输入只拦新增 Critical，新增 `new-critical-count` 等输出，PR 评论分组展示新增 / 已消除；
+  - v0.5.1 扩展：`baseline` 输入只拦新增 Critical，新增 `new-critical-count` 等输出，PR 评论分组展示新增 / 已消除；
   - fork PR 的默认 token 只读，评论 403 降级为警告，不让体检结论变红；
-  - 配套 GitLab CI 模板与 pre-commit hook 已于 v0.6.0 补齐（见 [`ci-integration.md`](ci-integration.md)）。
+  - 配套 GitLab CI 模板与 pre-commit hook 已于 v0.5.1 补齐（见 [`ci-integration.md`](ci-integration.md)）。
 - [x] **PDF 导出** ✅ 已于 2026-10-31 落地
   - typst 0.13（Apache-2.0，MSRV 1.80）排版 A4 报告：信息表、五维评分表、原生 polygon 雷达图与全部结论（evidence 保持掩码）；
   - 中文字体取系统 CJK 字体（macOS 苹方 / Windows 微软雅黑等 / Linux Noto CJK·文泉驿），不随安装包分发、导出全程离线；全缺失时报错并给出各平台安装指引；
@@ -286,7 +286,7 @@
   - 插件作者文档见 [`plugins.md`](plugins.md)；22 个沙箱 / ABI 用例 + 10 个桌面端插件
     目录 / 体积 / 路径穿越 / 导入用例。
 - [ ] **团队报告协作（Report as Code）**
-  - 报告存入团队 Git 仓库，整改项经 PR 评审闭环（v0.6.0 已落地仓库内基线对比、显式 `--save-baseline`、CI 门禁、`rb baseline diff` 与 Action PR 基线变更评审；接受 Critical 的决策仍由评审者在 PR 中做出）；
+  - 报告存入团队 Git 仓库，整改项经 PR 评审闭环（v0.5.1 已落地仓库内基线对比、显式 `--save-baseline`、CI 门禁、`rb baseline diff` 与 Action PR 基线变更评审；接受 Critical 的决策仍由评审者在 PR 中做出）；
   - 可选加密分享链接作为云增值，仍留待后续，默认保持纯本地（本期明确不做）。
 - [ ] **rb-core 跨语言嵌入**
   - 暴露 C ABI / wasm 包，供 IDE 插件、DevOps 平台嵌入检查引擎——从应用变为库。

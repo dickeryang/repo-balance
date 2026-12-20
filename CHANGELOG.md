@@ -4,7 +4,7 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-## [未发布]
+## [0.5.1] - 2026-12-20
 
 ### 新增
 
@@ -17,7 +17,7 @@
   - 内核结构调整：`Checker::id` 返回 `&str`（插件 id 运行时载入）、`ScanProgress.checker_id` 改为 `String`、`SliceData` 补 `Serialize/Deserialize`（`snake_case` 键名与文档一致）、新增 `RbError::Plugin`；
   - 文档：[`docs/plugins.md`](docs/plugins.md)（ABI / 元数据 / 输入输出 / 资源与失败语义）；新增 22 个沙箱与 ABI 用例、10 个桌面端插件目录 / 体积 / 路径穿越 / 导入用例、1 个错误映射用例。
 
-### 新增（v0.6.0 开发收口）
+### 新增（插件生态 / 离线漏洞库 / Report as Code 收口）
 
 - **插件生态收口**：
   - 最小示例插件 `examples/plugins/todo-scan/`（`#![no_std]`、零宿主导入、手写 JSON 解析，扫描工作区 `TODO` / `FIXME`，最多 6 条 Warning 样本）与 `scripts/build-example-plugin.sh`（检查 `wasm32-unknown-unknown` → 构建 → 复制到 `target/example-plugins/` → `rb plugin` 校验）；CI 质量门禁新增「示例插件构建与 ABI 校验」步骤；ABI v1 冻结；
@@ -42,13 +42,17 @@
   - CLI：新增只读子命令 `rb baseline diff --base <base.json> --head <head.json> [--json|--markdown]`（人类可读摘要 + 接受 / 移除分项；`--markdown` 接受 / 移除表格与接受 Critical 警告，单元格转义沿用既有口径；退出码 0 成功、1 参数 / 读取 / 解析失败，不写文件、不扫描仓库）；JSON 输出含 `base` / `head` 元信息（路径 / repoPath / createdAt / totalScore / commit / branch / findingCount）与 `accepted*` / `removed*` 计数及明细；新增 2 个 JSON / Markdown 与参数解析用例，端到端基线用例断言来源字段落盘；
   - 官方 GitHub Action：新增 `baseline-base` 输入（显式指定目标分支基线路径）与 `baseline-changed` / `baseline-accepted-count` / `baseline-removed-count` / `baseline-accepted-critical-count` 输出；`pull_request` 事件且启用 `baseline` 时，在独立步骤读取目标分支同路径基线（`baseline-base` 优先；否则 `git fetch --depth=1` + `git show`，首次引入基线 / 读取失败仅提示跳过），调用 `rb baseline diff --json`，旧 CLI 告警跳过且不影响扫描门禁；`scripts/action-comment.py` 评论新增「🔄 基线变更（本 PR 评审）」分组（接受 / 移除表格、接受 Critical 显式警告、沿用转义与截断），回归用例增至 8 个；
   - 文档：[`docs/ci-integration.md`](docs/ci-integration.md) 新增 `rb baseline diff` 用法、JSON 示例、基线来源字段与 Action PR 评审说明；README / README_EN / [`docs/roadmap.md`](docs/roadmap.md) / CHANGELOG 同步。
-- **CI 接入补齐**：`docs/ci-integration.md` 新增 GitLab CI 模板（预编译 CLI 与源码构建两种）与 pre-commit hook 模板（`rb ignore` + `rb scan --ci --quiet`，自动检测 `.repobalance/baseline.json` 或 `RB_BASELINE`）；承诺 README / README_EN / roadmap 同步标记 v0.6.0 计划项完成、明确不做项保持未做。
+- **CI 接入补齐**：`docs/ci-integration.md` 新增 GitLab CI 模板（预编译 CLI 与源码构建两种）与 pre-commit hook 模板（`rb ignore` + `rb scan --ci --quiet`，自动检测 `.repobalance/baseline.json` 或 `RB_BASELINE`）；同步 README / README_EN / roadmap 标记本版计划项完成、明确不做项保持未做。
 
 ### 修复
 
+- **CI 与依赖修复（2026-12-20）**：
+  - **浅克隆自体检误报超大提交**：CI `actions/checkout` 默认 `fetch-depth: 1`（以及远程体检浅克隆）下边界提交父对象缺失，历史采集把边界树里的全部 215 个文件记为边界提交首次引入 → `commit-habits` 误报 Critical 导致自体检失败；现读取 `.git/shallow`，把边界提交整棵树按「窗口前已存在」保守排除，元数据 / 内容两条历史采集同口径，并补浅克隆回归用例；
+  - **供应链公告清零**：合入 cargo-patch 组（`serde_json` 1.0.157 修复 RUSTSEC-2026-0649 / 0650 / 0659，另含 regex / serde / thiserror / flate2 / tokio 补丁）并 `cargo update` 升级 `url` 2.5.9（RUSTSEC-2026-0592）、`cookie` 0.18.4（RUSTSEC-2026-0594）、`libz-sys` 1.1.33（RUSTSEC-2026-0544）、`rustix` 1.1.6（RUSTSEC-2026-0486）；`deny.toml` 审慎忽略 typst 0.13 → citationberg 传递的 `quick-xml` 0.36.2 两条 DoS 公告（PDF 模板不使用 bibliography / CSL，应用内不解析外部 XML；上游 citationberg 最新版仍约束 `^0.38.1`），`cargo deny check` 通过；
+  - **Dependabot 待处理 PR 收束**：合入 npm-patch 组（`element-plus` 2.14.9 / `vue` 3.5.47 / `vitest` 1.6.1）并以 `cargo update` 升级 `tauri-plugin-dialog` 2.8.4 / `tauri-plugin-fs` 2.7.1 / `rfd` 0.17.2 替代过期基线的 #8；在 GitHub 仓库创建缺失的 `dependencies` 标签，消除三条 Dependabot 配置报错；前端 58 用例与全量 Rust 用例通过。
 - **发布前全量一致性审查修复·第七轮（2026-12-20）**：
   - **离线索引严重度解析与合并**：`scripts/build-vuln-index.sh` 原 CVSS 回退判断 `"/CVSS:" in score` 匹配不到标准 `CVSS:3.1/...` 向量且取末段不是分值 → 现支持数字分、CVSS v3.x / v2 向量按规范计算基础分（v4 不猜测、留空回落 Warning），`database_specific` / `ecosystem_specific` 统一大小写并补 `MEDIUM`，同一公告多 affected 合并按 `缺失 < info < warning < critical` 取更严重等级；新增 `scripts/test_build_vuln_index.py` 用本地 `file://` OSV 归档夹具离线回归映射 / 区间 / 排序 / 确定性 gzip，并接入 CI；
-  - **macOS 自带 Bash 3.2 多字节变量名崩溃与发布说明卡死**：`$VAR` 紧跟全角标点被解析成非法变量名，`set -u` 下报 `unbound variable` 且错误文案乱码 → `scripts/build-vuln-index.sh` / `scripts/release-notes.sh` / `scripts/build-example-plugin.sh` / `scripts/build-demo-fixture.sh` 与 `action.yml` 全部改为 `${VAR}` 写法；`release-notes.sh` 的 `${BODY//[[:space:]]/}` 判空在 0.6.0 大段多字节正文上于 Bash 3.2 卡死（>120s）→ 改用 `grep -q '[^[:space:]]'` 线性扫描；
+  - **macOS 自带 Bash 3.2 多字节变量名崩溃与发布说明卡死**：`$VAR` 紧跟全角标点被解析成非法变量名，`set -u` 下报 `unbound variable` 且错误文案乱码 → `scripts/build-vuln-index.sh` / `scripts/release-notes.sh` / `scripts/build-example-plugin.sh` / `scripts/build-demo-fixture.sh` 与 `action.yml` 全部改为 `${VAR}` 写法；`release-notes.sh` 的 `${BODY//[[:space:]]/}` 判空在本版大段多字节正文上于 Bash 3.2 卡死（>120s）→ 改用 `grep -q '[^[:space:]]'` 线性扫描；
   - **Action PR 基线对比输出与跨平台**：解析 `baseline-diff.json` 改为捕获失败、先校验再写输出（解析 / 读取失败仅告警且 `baseline-*` 保持为空，不再静默输出 `0/false`；跳过对比时也不写伪计数，与文档「仅在可对比时输出」一致）；目标分支读取优先使用 `base.sha`（原优先 `base_ref` 与文档不符）；Windows 下 `RUNNER_TEMP` 先归一化为正斜杠，避免临时基线路径失效；
   - **PR 评论 API 分块响应**：`scripts/action-comment.py` 的 `api_request` 依赖 `HTTPResponse.length`，GitHub 分块响应（chunked）时为 `None` 被当成空响应，GET 评论列表返回 `{}` → 找不到既有评论而重复发表；现完整读取响应体再解析 JSON，回归用例增至 9 个；
   - **基线来源字段 Markdown 转义**：`rb baseline diff --markdown` / PR 评论中手工编辑或含反引号的 `commit` / `branch` 原样插入 code span 会破坏 Markdown → 统一经 `md_cell` 转义并补用例；
@@ -168,7 +172,7 @@
   - 试算返回被忽略文件数 / 占比 / 字节总数（遍历工作区文件元数据的**精确值**，非采样外推）与最多 20 条路径样本，超出时如实标注「仅显示前 20 个」
   - **静态检查**「写了却不会生效」的三类规则：空模式（`/`、`!` 等无有效路径段）、反斜杠分隔、规则重复；**只提示、不阻止保存**（带注释或待定条目的中间态是用户的自由）
   - CLI 新增 `rb ignore <path>`：同口径只读校验，存在可疑规则时退出码 1，可放进 CI / pre-commit
-  - 这是桌面端 GUI **唯一写入被检查仓库**的操作（只写根目录这一个文件，不触碰 git 对象库与提交历史；v0.6.0 起 CLI 另有显式 `--save-baseline` 原子写基线文件，见下文「v0.6.0 开发收口」），README 安全章节与设置页均已如实标注；语法与口径见 [`docs/ignore-rules.md`](docs/ignore-rules.md)
+  - 这是桌面端 GUI **唯一写入被检查仓库**的操作（只写根目录这一个文件，不触碰 git 对象库与提交历史；0.5.1 起 CLI 另有显式 `--save-baseline` 原子写基线文件，见上文「新增」），README 安全章节与设置页均已如实标注；语法与口径见 [`docs/ignore-rules.md`](docs/ignore-rules.md)
 - **多仓库批量体检**：连接页「批量选择目录」→ 串行队列 → 汇总对比看板（新视图 `BatchView`）
   - 队列逐仓复用单仓扫描管线（`scan-done` / `scan-error` 按代际号收尾，无需新增扫描命令）；**单仓失败只在队列里标红，不中断整批**；取消批量会中止当前仓库并把剩余标记为跳过
   - 看板：整批进度 + 每仓状态 / 总分 / 问题数 / 严重数 / 用时；已完成仓库按总分排序对比，平均分只统计已完成仓库（未覆盖维度不参与），失败原因直接展示在对应行
@@ -294,6 +298,6 @@
 
 - CSP `default-src 'self'`、权限最小集（无 `fs` / `shell`）、纯本地零网络、evidence 掩码
 
-[未发布]: https://github.com/dickeryang/repo-balance/compare/v0.5.0...HEAD
+[0.5.1]: https://github.com/dickeryang/repo-balance/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/dickeryang/repo-balance/compare/v0.1.0...v0.5.0
 [0.1.0]: https://github.com/dickeryang/repo-balance/releases/tag/v0.1.0

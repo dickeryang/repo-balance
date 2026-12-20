@@ -317,29 +317,36 @@ repo-balance/
 > 以下仅为概要；未完成的功能一律标记为未完成，文档不超前于实现。
 > 已完成版本的能力归档见下方「版本历史」，逐条变更见 [`CHANGELOG.md`](CHANGELOG.md)。
 
-### 下一版本：v0.6.0（开发完成，待发布）
+### 最新版本：v0.5.1（2026-12-20 发布）
 
-> 完整范围、验收标准与风险见 [`docs/roadmap.md`](docs/roadmap.md)「下一版本 v0.6.0 规划」。
+> 完整范围、验收标准与风险见 [`docs/roadmap.md`](docs/roadmap.md)「v0.5.1 版本范围」。
 
-**已完成、随 v0.6.0 发布：**
+**本版已完成并随 v0.5.1 发布：**
 
 - [x] **WASM 检查器插件（沙箱 ABI v1）**：第三方检查器运行在 wasmi 零宿主导入沙箱中（无法访问文件系统 / 网络 / 环境变量），受 50M 指令燃料、64 MiB 内存、8 MiB 输出与 1000 条结论上限约束；ABI v1 以 JSON 进出（`rb_alloc` / `rb_meta` / `rb_check`），插件结论统一加 `plugin.<id>.` 命名空间；CLI `--plugin FILE` + `rb plugin FILE` 校验，设置页可导入 / 查看 / 移除（存于本机应用数据目录，不写入被检查仓库）；见 [`docs/plugins.md`](docs/plugins.md)
-- [x] **v0.5.0 发布后补齐（已合入 master）**：`cancel_scan` 代际 CAS、未扫描内容披露（`contentSkipped`）、PDF 雷达图标签溢出修复、发布流水线补建三平台 CLI 二进制、`action.yml` 的 `args` 改用 `shlex` 解析，以及相关文档一致性修正（逐条见 CHANGELOG「未发布」）
+- [x] **v0.5.0 发布后补齐（随 v0.5.1 发布）**：`cancel_scan` 代际 CAS、未扫描内容披露（`contentSkipped`）、PDF 雷达图标签溢出修复、发布流水线补建三平台 CLI 二进制、`action.yml` 的 `args` 改用 `shlex` 解析，以及相关文档一致性修正（逐条见 CHANGELOG 0.5.1 小节）
 - [x] **插件生态收口**：新增最小示例插件 `examples/plugins/todo-scan/` 与 `scripts/build-example-plugin.sh` 构建 / ABI 校验并纳入 CI 回归；设置页每插件启用 / 停用（偏好存本机 `plugin-preferences.json`，停用不加载、不校验、不占维度覆盖度）；ABI v1 冻结，不做 ABI v2 / 在线插件市场
 - [x] **漏洞库随包分发**：发版流水线 `vuln-index` job 以 `scripts/build-vuln-index.sh` 生成裁剪到受支持生态的确定性 gzip 索引（头部元数据注释，失败仅告警不阻断发布）；桌面端随安装包内置只读基线（设置页显示「内置基线：版本 / 条目数 / 更新时间」，仍可导入新版 JSONL / `.jsonl.gz` 原子覆盖）；三平台 CLI 产物随附 `vuln-index.jsonl.gz` 并自动发现（`--vuln-db` 显式优先，缺失 / 损坏告警退回结构检查）；运行时保持零网络；见 [`docs/distribution.md`](docs/distribution.md)
 - [x] **Report as Code 基线（MVP）**：报告 JSON 增加 `schemaVersion`；`--save-baseline FILE` 显式原子写基线（约定 `.repobalance/baseline.json`，不破坏原文件），`--baseline FILE` 按 finding id 输出新增 / 已消除 / 既有；带基线时 `--ci` / `--json` 仅在新增 Critical 时退出码 2，未带基线保持既有口径；`--json` 增加 `baseline` 对比字段；GitHub Action 增加 `baseline` 输入与 `new-critical-count` 等输出，PR 评论分组展示新增 / 已消除并沿用稳定标记原位更新、转义与截断；见 [`docs/ci-integration.md`](docs/ci-integration.md)
 - [x] **Report as Code PR 评审闭环**：基线记录生成时的 `commit` / `branch`；新增只读 `rb baseline diff --base FILE --head FILE [--json|--markdown]` 比较目标分支与 PR 基线，按 finding id 输出接受 / 移除分组与严重度计数（接受 Critical 高亮）；GitHub Action 新增 `baseline-base` 输入与 `baseline-changed` 等输出，在 PR 中自动读取目标分支基线并把「基线变更」加入评论（旧 CLI 或首次引入基线仅提示跳过，不影响扫描门禁）；见 [`docs/ci-integration.md`](docs/ci-integration.md)
 - [x] **CI 接入补齐**：`docs/ci-integration.md` 新增 GitLab CI 模板（预编译 CLI 与源码构建两种）与 pre-commit hook 模板（`rb ignore` + `rb scan --ci`，可配基线）；云端分享 / 加密链接、rb-core C ABI / wasm、仓库基准分等明确不做
 
-### 中长期（v0.6 → v1.0）
+### 中长期（v0.5.1 → v1.0）
 
-- [ ] **团队报告协作后续**：Report as Code 仓库内基线与 PR 评审闭环已在 v0.6.0 开发落地；仅可选加密分享链接留待后续，默认保持纯本地
+- [ ] **团队报告协作后续**：Report as Code 仓库内基线与 PR 评审闭环已在 v0.5.1 落地；仅可选加密分享链接留待后续，默认保持纯本地
 - [ ] **rb-core 跨语言嵌入**：暴露 C ABI / wasm 包，供 IDE 插件、DevOps 平台嵌入检查引擎
 - [ ] **仓库基准分**：opt-in 匿名化基准数据集，与纯本地定位做显式区隔
 
 ## 版本历史
 
 > 完整逐条变更与修复审查记录见 [`CHANGELOG.md`](CHANGELOG.md)；路线图验收记录见 [`docs/roadmap.md`](docs/roadmap.md)。
+
+### v0.5.1（2026-12-20）
+
+- **插件生态**：WASM 检查器插件沙箱（wasmi 零宿主导入、ABI v1 冻结）、CLI `--plugin` / `rb plugin` 与设置页导入 / 列表 / 启用停用 / 移除；最小示例插件与 CI 构建校验
+- **离线漏洞库随包**：发布流水线生成裁剪 / 确定性 gzip 索引，桌面安装包内置基线（设置页展示版本与更新时间），三平台 CLI 产物随附并自动发现；运行时仍零网络
+- **Report as Code**：报告 `schemaVersion`、`--save-baseline` / `--baseline`、只读 `rb baseline diff`（JSON / Markdown）、PR 基线来源字段与 Action `baseline` / `baseline-base` 输入及评论分组
+- **CI 与供应链**：补齐 GitLab CI / pre-commit 模板；修复浅克隆自体检超大提交误报；清理依赖安全公告（cargo-deny 通过）；修复 Dependabot 缺失标签并收束待处理依赖更新 PR
 
 ### v0.5.0（2026-11-21）
 

@@ -47,7 +47,7 @@ rb scan . --ci --max-commits 2000
 ```bash
 # 1) 生成索引（需网络，可在 CI 中缓存；.gz 后缀或 --gzip 自动压缩）
 bash scripts/build-vuln-index.sh ./vuln-index.jsonl.gz \
-  --ecosystems npm,cargo --version v0.6.0 --updated 2026-12-20
+  --ecosystems npm,cargo --version v0.5.1 --updated 2026-12-20
 
 # 2) 扫描时指定（JSONL 与 .jsonl.gz 均可）
 rb scan . --ci --vuln-db ./vuln-index.jsonl.gz
@@ -240,7 +240,7 @@ jobs:
         with:
           path: .
           args: --max-commits 500      # 大仓库建议限范围
-          baseline: .repobalance/baseline.json   # 可选；需 CLI v0.6.0+
+          baseline: .repobalance/baseline.json   # 可选；需 CLI v0.5.1+
           comment: true                # PR 上更新体检评论
 ```
 
@@ -250,9 +250,9 @@ jobs:
 |---|---|---|
 | `path` | `.` | 要体检的仓库或目录 |
 | `args` | 空 | 附加 CLI 参数（`--max-commits` / `--since-days` / `--rules` / `--vuln-db` / `--plugin`） |
-| `baseline` | 空 | Report as Code 基线文件路径（相对工作区，如 `.repobalance/baseline.json`）。提供后仅新增 Critical 导致失败，并输出基线对比计数；需 CLI v0.6.0+，旧 CLI 会明确报错 |
+| `baseline` | 空 | Report as Code 基线文件路径（相对工作区，如 `.repobalance/baseline.json`）。提供后仅新增 Critical 导致失败，并输出基线对比计数；需 CLI v0.5.1+，旧 CLI 会明确报错 |
 | `baseline-base` | 空 | 可选：目标分支的基线文件路径（供 PR 基线变更评审对比）。留空时在 `pull_request` 事件自动从目标分支读取与 `baseline` 同路径的文件；首次引入基线或读取失败会跳过并提示 |
-| `cli-version` | `latest` | CLI 来源 Release tag；建议 pin 到具体版本保证可复现（使用 `baseline` 时须 v0.6.0+） |
+| `cli-version` | `latest` | CLI 来源 Release tag；建议 pin 到具体版本保证可复现（使用 `baseline` 时须 v0.5.1+） |
 | `fail-on` | `critical` | `critical` = 存在 Critical / 新增 Critical 失败；`never` = 只报告不拦截 |
 | `comment` | `false` | 在 PR 上发表 / 原位更新体检评论（仅 pull_request 事件） |
 | `report-artifact` | `repo-balance-report` | JSON 报告 artifact 名；留空不上传 |
@@ -298,7 +298,7 @@ jobs:
   `vuln-index.jsonl.gz`，解压到同一目录后 CLI 自动发现索引；自 **包含这些资产的 Release 起**可用
   （此前版本的 Release 没有 CLI 产物，会 404）；
   Linux 产物在 ubuntu-22.04 构建，要求 glibc ≥ 2.35；macOS 为 universal 双架构；
-- 引用建议 pin 到 tag（如 `@v0.6.0`）或 commit SHA，避免 master 变更影响流水线。
+- 引用建议 pin 到 tag（如 `@v0.5.1`）或 commit SHA，避免 master 变更影响流水线。
 
 ## GitLab CI 模板
 
@@ -330,7 +330,7 @@ repobalance:
       fi
 ```
 
-> 生产使用建议把 `latest` 换成具体版本 tag（例如 `v0.6.0`）保证可复现；压缩包解压到
+> 生产使用建议把 `latest` 换成具体版本 tag（例如 `v0.5.1`）保证可复现；压缩包解压到
 > `/usr/local/bin` 后，同目录的 `vuln-index.jsonl.gz` 会被 CLI 自动发现。若需要固定索引版本
 > 或裁剪生态，可在 job 里缓存 `scripts/build-vuln-index.sh` 的产物并用 `--vuln-db` 指定。
 

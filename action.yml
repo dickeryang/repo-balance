@@ -16,7 +16,7 @@ inputs:
     required: false
     default: ''
   baseline:
-    description: 'Report as Code 基线文件路径（如 .repobalance/baseline.json，相对工作区；需 CLI v0.6.0+）。提供后仅新增 Critical 导致任务失败，并输出新增 / 已消除 / 既有计数；留空保持任一 Critical 失败口径'
+    description: 'Report as Code 基线文件路径（如 .repobalance/baseline.json，相对工作区；需 CLI v0.5.1+）。提供后仅新增 Critical 导致任务失败，并输出新增 / 已消除 / 既有计数；留空保持任一 Critical 失败口径'
     required: false
     default: ''
   baseline-base:
@@ -139,11 +139,11 @@ runs:
         for t in shlex.split(sys.argv[1]):
             sys.stdout.write(t + "\0")
         ' "$RB_ARGS")
-        # baseline 需要 rb v0.6.0+：旧 CLI 不认识 --baseline，提前给出明确错误。
+        # baseline 需要 rb v0.5.1+：旧 CLI 不认识 --baseline，提前给出明确错误。
         if [[ -n "$RB_BASELINE" ]]; then
           help_text="$("$RB_BIN" --help 2>&1 || true)"
           if [[ "$help_text" != *"--baseline"* ]]; then
-            echo "::error::baseline 输入需要 RepoBalance CLI v0.6.0+（当前 cli-version=${RB_CLI_VERSION} 不支持 --baseline）；请升级 cli-version 或移除 baseline 输入"
+            echo "::error::baseline 输入需要 RepoBalance CLI v0.5.1+（当前 cli-version=${RB_CLI_VERSION} 不支持 --baseline）；请升级 cli-version 或移除 baseline 输入"
             exit 1
           fi
           args+=(--baseline "$RB_BASELINE")

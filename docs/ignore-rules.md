@@ -53,7 +53,7 @@ gitignore 风格子集，按行声明：
 4. **保存**：原子写（临时文件 + rename），成功即回写「已保存内容」用于脏标记。
 
 > 保存是**桌面端 GUI 唯一写入被检查仓库**的操作：只写根目录这一个文件，
-> 不触碰 git 对象库、提交历史与工作区其它内容。（v0.6.0 起 CLI 另有显式
+> 不触碰 git 对象库、提交历史与工作区其它内容。（v0.5.1 起 CLI 另有显式
 > `--save-baseline FILE` 原子写基线文件，见 [`ci-integration.md`](ci-integration.md)；
 > 两处可选写入均在 README / SECURITY 如实标注。）
 

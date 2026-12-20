@@ -239,7 +239,7 @@ AtomGit 流水线（`ci/atomgit-pipeline.yml`）目前只跑质量门禁与体�
 
 ```bash
 bash scripts/build-vuln-index.sh vuln-index.jsonl.gz \
-  --version v0.6.0 --updated "$(date -u +%Y-%m-%d)"
+  --version v0.5.1 --updated "$(date -u +%Y-%m-%d)"
 ```
 
 | 选项 | 说明 |
