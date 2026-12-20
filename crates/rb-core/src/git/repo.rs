@@ -89,6 +89,34 @@ impl GitRepo {
         Ok(Self { repo })
     }
 
+    /// 当前 HEAD 的提交 SHA 与分支名（空仓库 / 无提交返回 `None`）。
+    ///
+    /// 仅用于 Report as Code 基线记录生成来源（PR 评审追溯），不参与扫描结论；
+    /// detached HEAD 时分支名为 `None`。
+    pub fn head_provenance(&self) -> Result<Option<(String, Option<String>)>> {
+        let head = match self.repo.head() {
+            Ok(head) => head,
+            Err(e)
+                if matches!(
+                    e.code(),
+                    git2::ErrorCode::UnbornBranch | git2::ErrorCode::NotFound
+                ) =>
+            {
+                return Ok(None)
+            }
+            Err(e) => return Err(RbError::Git(e.to_string())),
+        };
+        let Some(oid) = head.target() else {
+            return Ok(None);
+        };
+        let branch = if head.is_branch() {
+            head.shorthand().ok().map(str::to_owned)
+        } else {
+            None
+        };
+        Ok(Some((oid.to_string(), branch)))
+    }
+
     /// 构建只读快照：分支、提交摘要、文件清单、大小与依赖清单文件。
     pub fn snapshot(&self) -> Result<RepoSnapshot> {
         let workdir = self
@@ -1283,6 +1311,21 @@ mod tests {
     use crate::model::scale::ScaleLevel;
     use crate::model::slice_meta::ContentSkipReason;
     use crate::testutil::TestRepo;
+
+    /// HEAD 来源：提交 SHA 与当前分支名；空仓库返回 None。
+    #[test]
+    fn 基线来源_HEAD提交与分支() {
+        let mut t = TestRepo::init();
+        t.commit(&[("a.txt", b"hi")], "init");
+        let git = GitRepo::open(t.path()).unwrap();
+        let (commit, branch) = git.head_provenance().unwrap().unwrap();
+        assert_eq!(commit.len(), 40);
+        assert_eq!(branch.as_deref(), Some("main"));
+
+        let empty = TestRepo::init();
+        let git = GitRepo::open(empty.path()).unwrap();
+        assert_eq!(git.head_provenance().unwrap(), None);
+    }
 
     /// ⑪ 工作区采集：覆盖 tracked 与未跟踪文件，路径正斜杠。
     #[test]

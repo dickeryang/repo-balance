@@ -6,6 +6,7 @@
 
 ```bash
 rb scan <path> [--ci|--json|--quiet] [--max-commits N] [--since-days N] [--vuln-db FILE] [--rules FILE] [--plugin FILE]… [--baseline FILE] [--save-baseline FILE]
+rb baseline diff --base <base.json> --head <head.json> [--json|--markdown]
 ```
 
 ### 选项
@@ -89,9 +90,9 @@ rb scan . --ci --baseline .repobalance/baseline.json
 - **退出码口径**：带 `--baseline` 时 `--ci`（以及 `--json`）仅在**新增 Critical** 时
   退出码 2；未带基线时保持既有「任一 Critical 即退出码 2」口径，不破坏兼容；
 - **基线文件格式**：`schemaVersion`（当前 `"1"`） + `createdAt` / `repoPath` /
-  `totalScore` + `findings`（`id` / `severity` / `category` / `title`）。读取时校验
-  `schemaVersion`，省略时按当前版本兼容读取；文件缺失、JSON 非法或版本不支持均返回
-  明确错误（退出码 1）；
+  `commit` / `branch`（后两项可选，记录生成基线的 HEAD 与分支）+ `totalScore` +
+  `findings`（`id` / `severity` / `category` / `title`）。读取时校验 `schemaVersion`，
+  省略时按当前版本兼容读取；文件缺失、JSON 非法或版本不支持均返回明确错误（退出码 1）；
 - **原子写**：`--save-baseline` 使用同目录唯一临时文件 + rename，父目录不存在会自动
   创建；写入 / rename 失败不破坏原基线文件。该写入是**仓库内第二种可选写入**
   （第一种是 `.repobalance-ignore`），仅在显式传入 `--save-baseline` 时发生；GUI 不做
@@ -100,6 +101,68 @@ rb scan . --ci --baseline .repobalance/baseline.json
   请按 CHANGELOG 提示刷新基线；
 - 默认基线路径只是约定，`--save-baseline` / `--baseline` 可指向任意路径（如
   `ci/baseline.json`）。
+
+### PR 评审：比较两份基线（`rb baseline diff`）
+
+PR 修改 `.repobalance/baseline.json`（整改后刷新基线，或接受既有问题）时，评审者需要看到
+**基线本身**变了什么——而不是只看扫描结果：
+
+```bash
+# 取目标分支的基线（GitHub Action 会自动完成；其它 CI 可手动 fetch）
+git fetch --depth=1 origin main
+git show FETCH_HEAD:.repobalance/baseline.json > /tmp/base-baseline.json
+
+# 对比：本 PR 接受 / 移除了哪些结论
+rb baseline diff --base /tmp/base-baseline.json --head .repobalance/baseline.json
+rb baseline diff --base /tmp/base-baseline.json --head .repobalance/baseline.json --json
+rb baseline diff --base /tmp/base-baseline.json --head .repobalance/baseline.json --markdown
+```
+
+- **只读**：只读两份基线 JSON，不写文件、不扫描仓库、不联网；
+- **对齐口径**：按 finding id；`accepted` 是 PR 基线新增的结论（被本 PR 接受为已知问题），
+  `removed` 是 PR 基线去掉的结论（已整改或 id 变化）；同一 id 仅改 severity / title / 总分
+  不算变更；
+- **评审重点**：`acceptedCriticalCount` 单独计数，Markdown 会高亮提示；`rb baseline diff`
+  本身退出码 0，是否接受由评审者在 PR 中决定，不替代人工评审；
+- **基线来源**：`--save-baseline` 自动写入当前 HEAD `commit` 与 `branch`（空仓库 / detached
+  HEAD 缺省为省略字段），diff 输出展示短 SHA 便于追溯基线来自哪个提交；
+- **退出码**：0 成功（无变更也是 0）；1 参数错误 / 基线文件读取或解析失败。
+
+`--json` 输出（供 CI / Action 解析）：
+
+```json
+{
+  "schemaVersion": "1",
+  "base": {
+    "path": "/tmp/base-baseline.json",
+    "repoPath": "/path/to/repo",
+    "createdAt": 1,
+    "totalScore": 80,
+    "commit": "base-sha",
+    "branch": "main",
+    "findingCount": 2
+  },
+  "head": {
+    "path": ".repobalance/baseline.json",
+    "repoPath": "/path/to/repo",
+    "createdAt": 2,
+    "totalScore": 90,
+    "commit": "head-sha",
+    "branch": "fix/baseline",
+    "findingCount": 3
+  },
+  "acceptedCount": 1,
+  "removedCount": 1,
+  "acceptedCriticalCount": 1,
+  "acceptedWarningCount": 0,
+  "acceptedInfoCount": 0,
+  "removedCriticalCount": 0,
+  "removedWarningCount": 1,
+  "removedInfoCount": 0,
+  "accepted": [{ "id": "secrets.env:.env", "severity": "critical", "title": "..." }],
+  "removed": [{ "id": "big-files.history:old.bin", "severity": "warning", "title": "..." }]
+}
+```
 
 ## 自定义规则
 
@@ -188,6 +251,7 @@ jobs:
 | `path` | `.` | 要体检的仓库或目录 |
 | `args` | 空 | 附加 CLI 参数（`--max-commits` / `--since-days` / `--rules` / `--vuln-db` / `--plugin`） |
 | `baseline` | 空 | Report as Code 基线文件路径（相对工作区，如 `.repobalance/baseline.json`）。提供后仅新增 Critical 导致失败，并输出基线对比计数；需 CLI v0.6.0+，旧 CLI 会明确报错 |
+| `baseline-base` | 空 | 可选：目标分支的基线文件路径（供 PR 基线变更评审对比）。留空时在 `pull_request` 事件自动从目标分支读取与 `baseline` 同路径的文件；首次引入基线或读取失败会跳过并提示 |
 | `cli-version` | `latest` | CLI 来源 Release tag；建议 pin 到具体版本保证可复现（使用 `baseline` 时须 v0.6.0+） |
 | `fail-on` | `critical` | `critical` = 存在 Critical / 新增 Critical 失败；`never` = 只报告不拦截 |
 | `comment` | `false` | 在 PR 上发表 / 原位更新体检评论（仅 pull_request 事件） |
@@ -204,6 +268,10 @@ jobs:
 | `new-count` | 新增结论总数（未启用 `baseline` 时等于当前结论总数） |
 | `resolved-count` | 已消除结论数（相对基线；未启用时为 `0`） |
 | `existing-count` | 既有结论数（相对基线；未启用时为 `0`） |
+| `baseline-changed` | 本 PR 是否修改了基线（`true` / `false`；仅在 PR、启用 `baseline` 且可对比时输出，否则为空） |
+| `baseline-accepted-count` | 本 PR 基线接受的结论数（head 基线相对目标分支新增；仅在可对比时输出，否则为空） |
+| `baseline-removed-count` | 本 PR 基线移除的结论数（目标分支基线相对 head 去掉；仅在可对比时输出，否则为空） |
+| `baseline-accepted-critical-count` | 本 PR 基线接受的 Critical 数（评审重点；仅在可对比时输出，否则为空） |
 | `conclusion` | `pass` / `critical`（启用 `baseline` 时按新增 Critical 判定，否则按任一 Critical 判定） |
 
 可用于后续步骤自定义门禁（如 `new-critical-count` 大于 0 时告警、总分低于阈值时备注等）。
@@ -217,6 +285,12 @@ jobs:
 - **评论原位更新**：评论带稳定标记，重复运行只编辑同一条，不会刷屏；启用基线时评论
   按「新增 / 已消除 / 既有」分组展示（既有结论折叠在 `<details>` 中），沿用单元格转义
   与行边界截断规则；fork PR 的默认 token 只读，评论 403 时降级为警告（体检结论不受影响）；
+- **PR 基线变更评审**：在 `pull_request` 事件且提供 `baseline` 时，Action 会读取目标分支
+  同路径基线（`baseline-base` 可显式指定；否则执行一次 `git fetch` 后 `git show`，
+  首次引入基线 / 读取失败仅提示并跳过），调用 `rb baseline diff --json`，把结果写入
+  评论的「🔄 基线变更（本 PR 评审）」分组（接受 / 移除分组展示，接受 Critical 单独警告）
+  与 `baseline-*` 输出；需要 CLI 支持 `rb baseline diff`，旧 CLI 会告警并跳过该分组
+  （不影响扫描门禁）；该 `git fetch` 只发生在 CI 侧，应用运行时仍零网络；
 - **CLI 产物**：action 下载对应平台的 Release 资产
   `repo-balance-cli-darwin-universal.tar.gz` / `repo-balance-cli-linux-x64.tar.gz` /
   `repo-balance-cli-windows-x64.tar.gz`，压缩包内同时包含 `rb`（Windows 为 `rb.exe`）与
@@ -337,7 +411,7 @@ fi
 
 | 流水线 | 文件 | 职责 |
 |---|---|---|
-| 质量门禁 | `.github/workflows/ci.yml` | 格式 / clippy（零 warning）/ 单元测试 / 示例插件构建与 ABI 校验 / 前端 lint、单测与构建；依赖许可证与漏洞审计（`deny.toml` + cargo-deny）；rb-core 覆盖率摘要 |
+| 质量门禁 | `.github/workflows/ci.yml` | 格式 / clippy（零 warning）/ 单元测试 / 示例插件构建与 ABI 校验 / Action 评论脚本回归 / 前端 lint、单测与构建；依赖许可证与漏洞审计（`deny.toml` + cargo-deny）；rb-core 覆盖率摘要 |
 | 自身体检 | `.github/workflows/repo-balance.yml` | `rb scan . --ci` 扫描本仓库，存在 Critical 结论即失败 |
 | 桌面打包 | `.github/workflows/build-desktop.yml` | tag 触发，先生成离线漏洞库索引，再打包 Windows / macOS / Linux 安装包与三平台 CLI 产物 |
 | AtomGit 流水线 | `ci/atomgit-pipeline.yml` | AtomGit 侧的质量门禁（rb-core）+ 自身体检 |

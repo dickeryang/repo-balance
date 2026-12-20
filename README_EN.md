@@ -235,6 +235,10 @@ cargo run -p rb-core --bin rb scan ./demo-repo --save-baseline .repobalance/base
 # Scan against the baseline: only new Critical findings exit with code 2; --json gains a baseline diff
 cargo run -p rb-core --bin rb scan ./demo-repo --ci --baseline .repobalance/baseline.json
 
+# PR review: compare the target-branch baseline with the PR baseline (read-only; --json / --markdown feed CI comments)
+git show main:.repobalance/baseline.json > /tmp/base-baseline.json
+cargo run -p rb-core --bin rb baseline diff --base /tmp/base-baseline.json --head .repobalance/baseline.json --markdown
+
 # Offline advisory index: auto-discovered next to the executable (vuln-index.jsonl(.gz)), or pass one explicitly
 cargo run -p rb-core --bin rb scan ./demo-repo --vuln-db ./vuln-index.jsonl.gz
 ```
@@ -337,11 +341,12 @@ Dimensions with no registered checker score `None` (shown as **N/A**) instead of
 - [x] **Plugin ecosystem wrap-up** — a minimal example plugin (`examples/plugins/todo-scan/`) plus `scripts/build-example-plugin.sh` build / ABI validation wired into CI regression; per-plugin enable / disable toggle in settings (preferences stored locally in `plugin-preferences.json`; disabled plugins are not loaded, not validated and do not count toward dimension coverage); ABI v1 is frozen, no ABI v2 or online plugin marketplace
 - [x] **Bundled advisory DB** — the release pipeline's `vuln-index` job runs `scripts/build-vuln-index.sh` to produce a deterministic gzip index trimmed to supported ecosystems (metadata header comment; failure only warns and never blocks the release); the desktop app ships a read-only built-in baseline (settings show "Built-in baseline: version / advisories / updated" and users can still atomically override it with a newer JSONL / `.jsonl.gz`); three-platform CLI archives bundle `vuln-index.jsonl.gz`, auto-discovered next to the executable (`--vuln-db` takes precedence; missing / corrupt indexes warn and fall back to structural checks); still zero network at runtime; see [`docs/distribution.md`](docs/distribution.md)
 - [x] **Report as Code baseline (MVP)** — report JSON gains `schemaVersion`; `--save-baseline FILE` explicitly writes a baseline atomically (convention `.repobalance/baseline.json`, old file preserved on failure), and `--baseline FILE` diffs by finding id into new / resolved / existing; with a baseline `--ci` / `--json` exit with code 2 only for new Critical findings, while the no-baseline behaviour is unchanged; `--json` adds a `baseline` diff object; the GitHub Action gains a `baseline` input and `new-critical-count` etc. outputs, and the PR comment groups new / resolved while keeping the stable marker in-place update, escaping and truncation rules; see [`docs/ci-integration.md`](docs/ci-integration.md)
+- [x] **Report as Code PR review loop** — baselines record the `commit` / `branch` they were generated from; a read-only `rb baseline diff --base FILE --head FILE [--json|--markdown]` compares the target-branch and PR baselines by finding id into accepted / removed groups with severity counts (accepted Critical findings highlighted); the GitHub Action adds a `baseline-base` input and `baseline-changed` etc. outputs, automatically reads the target-branch baseline on PRs and adds a "baseline change" section to the comment (old CLIs or a first-time baseline only warn and skip, never affecting the scan gate); see [`docs/ci-integration.md`](docs/ci-integration.md)
 - [x] **CI integration follow-ups** — `docs/ci-integration.md` adds GitLab CI templates (prebuilt CLI and source-build variants) and a pre-commit hook template (`rb ignore` + `rb scan --ci`, optionally with a baseline); cloud sharing / encrypted links, rb-core C ABI / wasm and repository benchmark scores remain explicitly out of scope
 
 ### Mid / long term (v0.6 → v1.0)
 
-- [ ] **Team report collaboration follow-ups** — the in-repo baseline loop of Report as Code lands in v0.6.0; closing remediation items through PR review and optional encrypted sharing links come later, local-first by default
+- [ ] **Team report collaboration follow-ups** — the in-repo baseline loop and PR review loop of Report as Code are done in the v0.6.0 development cycle; only optional encrypted sharing links remain for later, local-first by default
 - [ ] **rb-core cross-language embedding** — expose a C ABI / wasm package so IDEs and DevOps platforms can embed the check engine
 - [ ] **Repository benchmark scores** — opt-in anonymized benchmark dataset, explicitly separated from the local-first positioning
 

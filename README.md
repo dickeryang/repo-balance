@@ -235,6 +235,10 @@ cargo run -p rb-core --bin rb scan ./demo-repo --save-baseline .repobalance/base
 # 带基线扫描：仅新增 Critical 以退出码 2 失败；--json 输出带 baseline 对比字段
 cargo run -p rb-core --bin rb scan ./demo-repo --ci --baseline .repobalance/baseline.json
 
+# PR 评审：对比目标分支基线与 PR 基线（只读；--json / --markdown 可接 CI 评论）
+git show main:.repobalance/baseline.json > /tmp/base-baseline.json
+cargo run -p rb-core --bin rb baseline diff --base /tmp/base-baseline.json --head .repobalance/baseline.json --markdown
+
 # 离线漏洞库索引：默认自动发现可执行文件旁的 vuln-index.jsonl(.gz)，也可显式指定
 cargo run -p rb-core --bin rb scan ./demo-repo --vuln-db ./vuln-index.jsonl.gz
 ```
@@ -323,11 +327,12 @@ repo-balance/
 - [x] **插件生态收口**：新增最小示例插件 `examples/plugins/todo-scan/` 与 `scripts/build-example-plugin.sh` 构建 / ABI 校验并纳入 CI 回归；设置页每插件启用 / 停用（偏好存本机 `plugin-preferences.json`，停用不加载、不校验、不占维度覆盖度）；ABI v1 冻结，不做 ABI v2 / 在线插件市场
 - [x] **漏洞库随包分发**：发版流水线 `vuln-index` job 以 `scripts/build-vuln-index.sh` 生成裁剪到受支持生态的确定性 gzip 索引（头部元数据注释，失败仅告警不阻断发布）；桌面端随安装包内置只读基线（设置页显示「内置基线：版本 / 条目数 / 更新时间」，仍可导入新版 JSONL / `.jsonl.gz` 原子覆盖）；三平台 CLI 产物随附 `vuln-index.jsonl.gz` 并自动发现（`--vuln-db` 显式优先，缺失 / 损坏告警退回结构检查）；运行时保持零网络；见 [`docs/distribution.md`](docs/distribution.md)
 - [x] **Report as Code 基线（MVP）**：报告 JSON 增加 `schemaVersion`；`--save-baseline FILE` 显式原子写基线（约定 `.repobalance/baseline.json`，不破坏原文件），`--baseline FILE` 按 finding id 输出新增 / 已消除 / 既有；带基线时 `--ci` / `--json` 仅在新增 Critical 时退出码 2，未带基线保持既有口径；`--json` 增加 `baseline` 对比字段；GitHub Action 增加 `baseline` 输入与 `new-critical-count` 等输出，PR 评论分组展示新增 / 已消除并沿用稳定标记原位更新、转义与截断；见 [`docs/ci-integration.md`](docs/ci-integration.md)
+- [x] **Report as Code PR 评审闭环**：基线记录生成时的 `commit` / `branch`；新增只读 `rb baseline diff --base FILE --head FILE [--json|--markdown]` 比较目标分支与 PR 基线，按 finding id 输出接受 / 移除分组与严重度计数（接受 Critical 高亮）；GitHub Action 新增 `baseline-base` 输入与 `baseline-changed` 等输出，在 PR 中自动读取目标分支基线并把「基线变更」加入评论（旧 CLI 或首次引入基线仅提示跳过，不影响扫描门禁）；见 [`docs/ci-integration.md`](docs/ci-integration.md)
 - [x] **CI 接入补齐**：`docs/ci-integration.md` 新增 GitLab CI 模板（预编译 CLI 与源码构建两种）与 pre-commit hook 模板（`rb ignore` + `rb scan --ci`，可配基线）；云端分享 / 加密链接、rb-core C ABI / wasm、仓库基准分等明确不做
 
 ### 中长期（v0.6 → v1.0）
 
-- [ ] **团队报告协作后续**：Report as Code 的仓库内基线闭环在 v0.6.0 落地；整改项 PR 评审闭环与可选加密分享链接留待后续，默认保持纯本地
+- [ ] **团队报告协作后续**：Report as Code 仓库内基线与 PR 评审闭环已在 v0.6.0 开发落地；仅可选加密分享链接留待后续，默认保持纯本地
 - [ ] **rb-core 跨语言嵌入**：暴露 C ABI / wasm 包，供 IDE 插件、DevOps 平台嵌入检查引擎
 - [ ] **仓库基准分**：opt-in 匿名化基准数据集，与纯本地定位做显式区隔
 

@@ -76,6 +76,12 @@ pub struct Baseline {
     /// 保存基线时的仓库标识（仅记录，不参与 diff）。
     #[serde(default)]
     pub repo_path: String,
+    /// 保存基线时的 HEAD 提交 SHA（可选；用于 PR 评审追溯基线来源）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// 保存基线时的当前分支名（可选；detached HEAD / 空仓库为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     /// 保存基线时的总分（全部维度 N/A 时为 `None`）。
     #[serde(default)]
     pub total_score: Option<u8>,
@@ -90,6 +96,8 @@ impl Baseline {
             schema_version: BASELINE_SCHEMA_VERSION.to_owned(),
             created_at,
             repo_path: report.repo_path.clone(),
+            commit: None,
+            branch: None,
             total_score: report.scores.total(),
             findings: report
                 .findings
@@ -97,6 +105,13 @@ impl Baseline {
                 .map(BaselineFinding::from_finding)
                 .collect(),
         }
+    }
+
+    /// 附加基线来源信息（HEAD 提交 / 分支）；仅记录，不参与 diff。
+    pub fn with_provenance(mut self, commit: Option<String>, branch: Option<String>) -> Self {
+        self.commit = commit;
+        self.branch = branch;
+        self
     }
 
     /// 校验基线格式版本。
@@ -188,6 +203,45 @@ impl Baseline {
             existing_findings,
         }
     }
+
+    /// 与另一份基线比较（`self` 为目标分支基线，`head` 为 PR 中的基线）。
+    ///
+    /// 按 finding id 对齐：`accepted` 是 head 新增到基线的结论（即被本 PR 接受为
+    /// 已知问题），`removed` 是 head 不再保留的结论（已整改或 id 变化）。
+    /// 用于 PR 评审：接受 Critical 必须被评审者明确看到。
+    pub fn diff_baseline(&self, head: &Baseline) -> BaselineChange {
+        let base_ids: HashSet<&str> = self.findings.iter().map(|f| f.id.as_str()).collect();
+        let head_ids: HashSet<&str> = head.findings.iter().map(|f| f.id.as_str()).collect();
+
+        let accepted: Vec<BaselineFinding> = head
+            .findings
+            .iter()
+            .filter(|f| !base_ids.contains(f.id.as_str()))
+            .cloned()
+            .collect();
+        let removed: Vec<BaselineFinding> = self
+            .findings
+            .iter()
+            .filter(|f| !head_ids.contains(f.id.as_str()))
+            .cloned()
+            .collect();
+
+        let count_sev = |items: &[BaselineFinding], sev: Severity| {
+            items.iter().filter(|f| f.severity == sev).count()
+        };
+        BaselineChange {
+            base_finding_count: self.findings.len(),
+            head_finding_count: head.findings.len(),
+            accepted_critical: count_sev(&accepted, Severity::Critical),
+            accepted_warning: count_sev(&accepted, Severity::Warning),
+            accepted_info: count_sev(&accepted, Severity::Info),
+            removed_critical: count_sev(&removed, Severity::Critical),
+            removed_warning: count_sev(&removed, Severity::Warning),
+            removed_info: count_sev(&removed, Severity::Info),
+            accepted,
+            removed,
+        }
+    }
 }
 
 /// 基线对比结果：新增 / 已消除 / 既有。
@@ -228,6 +282,52 @@ impl BaselineDiff {
     }
 }
 
+/// 两份基线文件之间的变更（PR 评审口径）。
+///
+/// 与 [`BaselineDiff`] 的区别：后者是「基线 vs 当前扫描」，本类型是
+/// 「目标分支基线 vs PR 基线」，用于评审 PR 把哪些结论**接受**进了基线。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaselineChange {
+    /// 目标分支基线中的结论数。
+    pub base_finding_count: usize,
+    /// PR 基线中的结论数。
+    pub head_finding_count: usize,
+    /// 本 PR 接受（新增到基线）的结论，保持 PR 基线顺序。
+    pub accepted: Vec<BaselineFinding>,
+    /// 本 PR 移除（不再保留在基线）的结论，保持目标基线顺序。
+    pub removed: Vec<BaselineFinding>,
+    /// 接受结论中的 Critical 数（评审重点）。
+    pub accepted_critical: usize,
+    /// 接受结论中的 Warning 数。
+    pub accepted_warning: usize,
+    /// 接受结论中的 Info 数。
+    pub accepted_info: usize,
+    /// 移除结论中的 Critical 数。
+    pub removed_critical: usize,
+    /// 移除结论中的 Warning 数。
+    pub removed_warning: usize,
+    /// 移除结论中的 Info 数。
+    pub removed_info: usize,
+}
+
+impl BaselineChange {
+    /// 接受结论总数。
+    pub fn accepted_count(&self) -> usize {
+        self.accepted.len()
+    }
+
+    /// 移除结论总数。
+    pub fn removed_count(&self) -> usize {
+        self.removed.len()
+    }
+
+    /// 两份基线是否没有 id 级变化（严重度 / 标题变化不算变更）。
+    pub fn is_empty(&self) -> bool {
+        self.accepted.is_empty() && self.removed.is_empty()
+    }
+}
+
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod tests {
@@ -252,6 +352,8 @@ mod tests {
             schema_version: BASELINE_SCHEMA_VERSION.into(),
             created_at: 1,
             repo_path: "/tmp/demo".into(),
+            commit: None,
+            branch: None,
             total_score: Some(80),
             findings: vec![
                 BaselineFinding {
@@ -310,6 +412,165 @@ mod tests {
         assert_eq!(diff.existing_count(), 1);
     }
 
+    /// 基线到基线的 PR 评审 diff：接受 / 移除按 id 对齐，严重度计数准确。
+    #[test]
+    fn 基线变更_接受与移除按id对齐并计数() {
+        let base = Baseline {
+            schema_version: BASELINE_SCHEMA_VERSION.into(),
+            created_at: 1,
+            repo_path: "/tmp/demo".into(),
+            commit: Some("base-sha".into()),
+            branch: Some("main".into()),
+            total_score: Some(80),
+            findings: vec![
+                BaselineFinding {
+                    id: "keep.warning".into(),
+                    severity: Severity::Warning,
+                    category: Some(Category::Structure),
+                    title: "既有".into(),
+                },
+                BaselineFinding {
+                    id: "removed.critical".into(),
+                    severity: Severity::Critical,
+                    category: Some(Category::Security),
+                    title: "已整改的 Critical".into(),
+                },
+            ],
+        };
+        let head = Baseline {
+            schema_version: BASELINE_SCHEMA_VERSION.into(),
+            created_at: 2,
+            repo_path: "/tmp/demo".into(),
+            commit: Some("head-sha".into()),
+            branch: Some("fix/baseline".into()),
+            total_score: Some(90),
+            findings: vec![
+                // 同 id 即使 severity / title 变化也不算接受或移除。
+                BaselineFinding {
+                    id: "keep.warning".into(),
+                    severity: Severity::Info,
+                    category: Some(Category::Structure),
+                    title: "标题可变化".into(),
+                },
+                BaselineFinding {
+                    id: "accepted.critical".into(),
+                    severity: Severity::Critical,
+                    category: Some(Category::Security),
+                    title: "本 PR 接受 Critical".into(),
+                },
+                BaselineFinding {
+                    id: "accepted.warning".into(),
+                    severity: Severity::Warning,
+                    category: Some(Category::Structure),
+                    title: "本 PR 接受 Warning".into(),
+                },
+            ],
+        };
+
+        let change = base.diff_baseline(&head);
+        assert_eq!(change.base_finding_count, 2);
+        assert_eq!(change.head_finding_count, 3);
+        assert_eq!(
+            change
+                .accepted
+                .iter()
+                .map(|f| f.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["accepted.critical", "accepted.warning"]
+        );
+        assert_eq!(
+            change
+                .removed
+                .iter()
+                .map(|f| f.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["removed.critical"]
+        );
+        assert_eq!(change.accepted_count(), 2);
+        assert_eq!(change.removed_count(), 1);
+        assert_eq!(change.accepted_critical, 1);
+        assert_eq!(change.accepted_warning, 1);
+        assert_eq!(change.accepted_info, 0);
+        assert_eq!(change.removed_critical, 1);
+        assert_eq!(change.removed_warning, 0);
+        assert_eq!(change.removed_info, 0);
+        assert!(!change.is_empty());
+    }
+
+    /// 两份基线 id 集合一致时没有变更（即使严重度 / 标题 / 总分不同）。
+    #[test]
+    fn 基线变更_同id集合无变更() {
+        let base = Baseline {
+            schema_version: BASELINE_SCHEMA_VERSION.into(),
+            created_at: 1,
+            repo_path: "/tmp/demo".into(),
+            commit: None,
+            branch: None,
+            total_score: Some(80),
+            findings: vec![BaselineFinding {
+                id: "same.id".into(),
+                severity: Severity::Warning,
+                category: None,
+                title: "旧标题".into(),
+            }],
+        };
+        let head = Baseline {
+            schema_version: BASELINE_SCHEMA_VERSION.into(),
+            created_at: 2,
+            repo_path: "/tmp/other".into(),
+            commit: None,
+            branch: None,
+            total_score: Some(60),
+            findings: vec![BaselineFinding {
+                id: "same.id".into(),
+                severity: Severity::Critical,
+                category: Some(Category::Security),
+                title: "新标题".into(),
+            }],
+        };
+        let change = base.diff_baseline(&head);
+        assert!(change.is_empty());
+        assert_eq!(change.accepted_count(), 0);
+        assert_eq!(change.removed_count(), 0);
+        assert_eq!(change.accepted_critical, 0);
+        assert_eq!(change.removed_warning, 0);
+    }
+
+    /// 基线记录来源：with_provenance 落盘 / 读回保留；旧基线缺字段为 None。
+    #[test]
+    fn 基线来源_可选字段兼容旧文件() {
+        let baseline = Baseline::from_report(
+            &ScanReport {
+                schema_version: crate::model::report::REPORT_SCHEMA_VERSION.into(),
+                repo_path: "/tmp/demo".into(),
+                findings: Vec::new(),
+                scores: Scores {
+                    structure: Some(100),
+                    history: None,
+                    branches: None,
+                    deps: None,
+                    security: None,
+                },
+                started_at: 1,
+                duration_ms: 2,
+                checker_timings: Vec::new(),
+                content_skipped: Default::default(),
+                engine_version: "0.5.0".into(),
+            },
+            1,
+        )
+        .with_provenance(Some("abc123".into()), Some("main".into()));
+        let json = serde_json::to_string(&baseline).unwrap();
+        assert!(json.contains("\"commit\":\"abc123\""));
+        assert!(json.contains("\"branch\":\"main\""));
+
+        let legacy: Baseline = serde_json::from_str(r#"{"findings":[]}"#).unwrap();
+        assert_eq!(legacy.commit, None);
+        assert_eq!(legacy.branch, None);
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!legacy_json.contains("\"commit\""), "{legacy_json}");
+    }
+
     /// 旧报告缺少 schemaVersion 按兼容处理；基线文件本身也兼容缺省 schemaVersion。
     #[test]
     fn 旧格式兼容_缺schemaVersion按当前版本() {
@@ -328,6 +589,8 @@ mod tests {
         let baseline: Baseline =
             serde_json::from_str(r#"{"findings":[{"id":"legacy.id"}]}"#).unwrap();
         assert_eq!(baseline.schema_version, "1");
+        assert_eq!(baseline.commit, None);
+        assert_eq!(baseline.branch, None);
         assert_eq!(baseline.findings[0].severity, Severity::Warning);
         assert_eq!(baseline.findings[0].title, "");
         baseline.validate().unwrap();
@@ -406,6 +669,8 @@ mod tests {
             schema_version: BASELINE_SCHEMA_VERSION.into(),
             created_at: 1,
             repo_path: "/old".into(),
+            commit: None,
+            branch: None,
             total_score: Some(50),
             findings: vec![BaselineFinding {
                 id: "old.id".into(),
@@ -423,6 +688,8 @@ mod tests {
             schema_version: BASELINE_SCHEMA_VERSION.into(),
             created_at: 2,
             repo_path: "/new".into(),
+            commit: None,
+            branch: None,
             total_score: None,
             findings: Vec::new(),
         };
@@ -445,6 +712,8 @@ mod tests {
             schema_version: BASELINE_SCHEMA_VERSION.into(),
             created_at: 1,
             repo_path: "/old".into(),
+            commit: None,
+            branch: None,
             total_score: None,
             findings: Vec::new(),
         };

@@ -6,6 +6,8 @@
   避免 CI 反复运行把 PR 刷成评论区；
 - 只展示报告里已有的字段（id / severity / title / 总分 / 计数 / 范围），
   evidence 在 CLI 出口就已掩码，这里不做二次加工、更不还原；
+- 若提供 `RB_BASELINE_DIFF`（`rb baseline diff --json` 输出），追加「基线变更」
+  分组，让评审者看到本 PR 接受 / 移除了哪些基线结论（接受 Critical 会显式警告）；
 - fork PR 的默认 token 只读，API 返回 403 时降级为警告退出 0——
   评论发不出去不应让本来通过的体检变红；其余 API 错误按失败处理。
 
@@ -67,7 +69,53 @@ def append_findings_table(lines: list[str], findings: list) -> None:
         lines.append("</details>")
 
 
-def format_comment(report: dict) -> str:
+def append_baseline_change(lines: list[str], diff: dict) -> None:
+    """渲染本 PR 的基线变更（目标分支基线 → PR 基线）。"""
+    accepted = diff.get("accepted") or []
+    removed = diff.get("removed") or []
+    accepted_count = diff.get("acceptedCount", len(accepted))
+    removed_count = diff.get("removedCount", len(removed))
+    accepted_critical = diff.get("acceptedCriticalCount", 0)
+
+    lines.append("### 🔄 基线变更（本 PR 评审）")
+    lines.append("")
+    if accepted_count == 0 and removed_count == 0:
+        lines.append("本 PR 的基线文件没有 id 级变化。")
+        lines.append("")
+        return
+    lines.append(
+        f"本 PR 修改了基线：✅ 接受 {accepted_count} 条（其中 Critical {accepted_critical}）"
+        f" · 🗑 移除 {removed_count} 条。"
+    )
+    if accepted_critical > 0:
+        lines.append("")
+        lines.append(
+            f"> ⚠ 本 PR 将 {accepted_critical} 条 Critical 纳入基线，请评审确认这是有意接受。"
+        )
+    lines.append("")
+
+    lines.append(f"#### ✅ 接受的基线结论（{accepted_count}）")
+    lines.append("")
+    if accepted:
+        append_findings_table(lines, accepted)
+    elif accepted_count == 0:
+        lines.append("没有接受新结论。")
+    else:
+        lines.append("没有接受结论明细（仅提供计数）。")
+    lines.append("")
+
+    lines.append(f"#### 🗑 移除的基线结论（{removed_count}）")
+    lines.append("")
+    if removed:
+        append_findings_table(lines, removed)
+    elif removed_count == 0:
+        lines.append("没有移除结论。")
+    else:
+        lines.append("没有移除结论明细（仅提供计数）。")
+    lines.append("")
+
+
+def format_comment(report: dict, baseline_diff: dict | None = None) -> str:
     """报告 JSON → Markdown。报告字段口径见 `rb scan --json`。"""
     total = report.get("totalScore")
     critical = report.get("critical", 0)
@@ -99,6 +147,9 @@ def format_comment(report: dict) -> str:
             "门禁仅拦截新增 Critical。"
         )
     lines.append("")
+
+    if isinstance(baseline_diff, dict):
+        append_baseline_change(lines, baseline_diff)
 
     if isinstance(baseline, dict):
         new_findings = baseline.get("new") or []
@@ -202,7 +253,21 @@ def main() -> int:
         print(f"[repobalance] 错误: 无法读取报告 {report_path}: {e}", file=sys.stderr)
         return 1
 
-    full = format_comment(report)
+    baseline_diff = None
+    diff_path = os.environ.get("RB_BASELINE_DIFF")
+    if diff_path and os.path.isfile(diff_path):
+        try:
+            with open(diff_path, encoding="utf-8") as f:
+                parsed = json.load(f)
+            if isinstance(parsed, dict):
+                baseline_diff = parsed
+        except (OSError, ValueError) as e:
+            print(
+                f"[repobalance] 警告: 无法读取基线变更 {diff_path}: {e}",
+                file=sys.stderr,
+            )
+
+    full = format_comment(report, baseline_diff)
     body = truncate_body(full)
 
     if "--print" in argv:

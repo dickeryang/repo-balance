@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use rb_core::baseline::{Baseline, BaselineDiff};
+use rb_core::baseline::{
+    Baseline, BaselineChange, BaselineDiff, BaselineFinding, BASELINE_SCHEMA_VERSION,
+};
 use rb_core::checker::{
     BigFilesChecker, CheckerRegistry, CommitHabitsChecker, ConflictMarkersChecker,
     CustomRulesChecker, DepsHealthChecker, SecretsChecker, ZombieBranchesChecker,
@@ -38,6 +40,9 @@ fn main() -> ExitCode {
             return usage();
         };
         return cmd_plugin(Path::new(&p));
+    }
+    if cmd == "baseline" {
+        return cmd_baseline(args.collect());
     }
     if cmd != "scan" && cmd != "scan-url" {
         eprintln!("未知命令: {cmd}");
@@ -268,7 +273,9 @@ fn run_scan(path: &Path, options: &ScanOptions, repo_label: Option<&str>) -> Res
     } = options;
     let (ci, json, quiet) = (*ci, *json, *quiet);
     let (max_commits, since_days) = (*max_commits, *since_days);
-    let mut snap = GitRepo::open(path)?.snapshot()?;
+    let repo = GitRepo::open(path)?;
+    let mut snap = repo.snapshot()?;
+    let provenance = repo.head_provenance()?;
     if let Some(label) = repo_label {
         snap.path = label.to_owned();
     }
@@ -338,7 +345,10 @@ fn run_scan(path: &Path, options: &ScanOptions, repo_label: Option<&str>) -> Res
 
     let baseline_diff = baseline.as_ref().map(|b| b.diff(&report.findings));
     if let Some(p) = save_baseline {
-        let saved = Baseline::from_report(&report, now_secs());
+        let mut saved = Baseline::from_report(&report, now_secs());
+        if let Some((commit, branch)) = provenance {
+            saved = saved.with_provenance(Some(commit), branch);
+        }
         saved.save_to(p)?;
         // 确认信息走 stderr，避免污染 --json 的单行 JSON 输出。
         eprintln!("已保存基线: {}", p.display());
@@ -887,11 +897,302 @@ fn cmd_plugin(file: &Path) -> ExitCode {
     }
 }
 
+/// `rb baseline diff`：比较两份基线文件（目标分支 vs PR），用于 PR 评审。
+///
+/// 只读：不写任何文件、不扫描仓库。`accepted` 是 PR 新纳入基线的结论，
+/// `removed` 是 PR 不再保留的结论；退出码只反映参数 / 读取 / 解析是否成功，
+/// 是否接受 Critical 由评审者决定（Action 会单独输出 accepted Critical 计数）。
+fn cmd_baseline(args: Vec<String>) -> ExitCode {
+    let Some(sub) = args.first() else {
+        baseline_usage();
+        return ExitCode::from(1);
+    };
+    if sub == "--help" || sub == "-h" {
+        baseline_usage();
+        return ExitCode::from(1);
+    }
+    if sub != "diff" {
+        eprintln!("未知 baseline 子命令: {sub}");
+        baseline_usage();
+        return ExitCode::from(1);
+    }
+    let parsed = match parse_baseline_diff_args(&args[1..]) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("{e}");
+            baseline_usage();
+            return ExitCode::from(1);
+        }
+    };
+    let base = match Baseline::load_from(&parsed.base) {
+        Ok(baseline) => baseline,
+        Err(e) => {
+            eprintln!("错误: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let head = match Baseline::load_from(&parsed.head) {
+        Ok(baseline) => baseline,
+        Err(e) => {
+            eprintln!("错误: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let change = base.diff_baseline(&head);
+    if parsed.json {
+        println!(
+            "{}",
+            baseline_change_json(&base, &head, &parsed.base, &parsed.head, &change)
+        );
+    } else if parsed.markdown {
+        print!("{}", baseline_change_markdown(&base, &head, &change));
+    } else {
+        print_baseline_change_human(&change);
+    }
+    ExitCode::SUCCESS
+}
+
+#[derive(Debug)]
+struct BaselineDiffArgs {
+    base: PathBuf,
+    head: PathBuf,
+    json: bool,
+    markdown: bool,
+}
+
+fn parse_baseline_diff_args(args: &[String]) -> std::result::Result<BaselineDiffArgs, String> {
+    let mut base = None;
+    let mut head = None;
+    let mut json = false;
+    let mut markdown = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--base" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    return Err("--base 需要基线文件路径参数".to_owned());
+                };
+                base = Some(PathBuf::from(raw));
+            }
+            "--head" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    return Err("--head 需要基线文件路径参数".to_owned());
+                };
+                head = Some(PathBuf::from(raw));
+            }
+            "--json" => json = true,
+            "--markdown" => markdown = true,
+            other => return Err(format!("未知选项: {other}")),
+        }
+        i += 1;
+    }
+    let Some(base) = base else {
+        return Err("缺少 --base <目标分支基线>".to_owned());
+    };
+    let Some(head) = head else {
+        return Err("缺少 --head <PR 基线>".to_owned());
+    };
+    if json && markdown {
+        return Err("--json 与 --markdown 不能同时使用".to_owned());
+    }
+    Ok(BaselineDiffArgs {
+        base,
+        head,
+        json,
+        markdown,
+    })
+}
+
+fn baseline_usage() {
+    eprintln!("用法: rb baseline diff --base <base.json> --head <head.json> [--json|--markdown]");
+    eprintln!();
+    eprintln!("  --base FILE      目标分支基线（如 git show origin/main:.repobalance/baseline.json > base.json）");
+    eprintln!("  --head FILE      PR 中的基线（如 .repobalance/baseline.json）");
+    eprintln!("  --json           单行 JSON 输出（供 CI / Action 解析）");
+    eprintln!("  --markdown       Markdown 输出（可直接贴到 PR 评论）");
+    eprintln!();
+    eprintln!("退出码: 0 成功（无变更也返回 0）；1 参数 / 读取 / 解析失败");
+}
+
+fn print_baseline_change_human(change: &BaselineChange) {
+    println!(
+        "基线变更: 接受 {} 条（Critical {} / Warning {} / Info {}）· 移除 {} 条（Critical {} / Warning {} / Info {}）",
+        change.accepted_count(),
+        change.accepted_critical,
+        change.accepted_warning,
+        change.accepted_info,
+        change.removed_count(),
+        change.removed_critical,
+        change.removed_warning,
+        change.removed_info
+    );
+    if change.is_empty() {
+        println!("  （两份基线没有 id 级变化）");
+        return;
+    }
+    for f in &change.accepted {
+        println!(
+            "  + [ACCEPTED][{}] {} — {}",
+            severity_upper(f.severity),
+            f.id,
+            f.title
+        );
+    }
+    for f in &change.removed {
+        println!(
+            "  - [REMOVED][{}] {} — {}",
+            severity_upper(f.severity),
+            f.id,
+            f.title
+        );
+    }
+}
+
+fn baseline_meta_json(baseline: &Baseline, path: &Path) -> serde_json::Value {
+    serde_json::json!({
+        "path": path.display().to_string(),
+        "repoPath": &baseline.repo_path,
+        "createdAt": baseline.created_at,
+        "totalScore": baseline.total_score,
+        "commit": &baseline.commit,
+        "branch": &baseline.branch,
+        "findingCount": baseline.findings.len(),
+    })
+}
+
+fn baseline_change_json(
+    base: &Baseline,
+    head: &Baseline,
+    base_path: &Path,
+    head_path: &Path,
+    change: &BaselineChange,
+) -> String {
+    let value = serde_json::json!({
+        "schemaVersion": BASELINE_SCHEMA_VERSION,
+        "base": baseline_meta_json(base, base_path),
+        "head": baseline_meta_json(head, head_path),
+        "acceptedCount": change.accepted_count(),
+        "removedCount": change.removed_count(),
+        "acceptedCriticalCount": change.accepted_critical,
+        "acceptedWarningCount": change.accepted_warning,
+        "acceptedInfoCount": change.accepted_info,
+        "removedCriticalCount": change.removed_critical,
+        "removedWarningCount": change.removed_warning,
+        "removedInfoCount": change.removed_info,
+        "accepted": change.accepted.iter().map(baseline_finding_brief).collect::<Vec<_>>(),
+        "removed": change.removed.iter().map(baseline_finding_brief).collect::<Vec<_>>(),
+    });
+    serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn baseline_change_markdown(base: &Baseline, head: &Baseline, change: &BaselineChange) -> String {
+    let mut lines = vec![
+        "## 🔄 仓衡基线变更".to_owned(),
+        String::new(),
+        format!(
+            "- 目标基线：{} 条结论{}",
+            base.findings.len(),
+            baseline_origin_note(base)
+        ),
+        format!(
+            "- PR 基线：{} 条结论{}",
+            head.findings.len(),
+            baseline_origin_note(head)
+        ),
+        format!(
+            "- 接受 {} 条（Critical {} / Warning {} / Info {}）",
+            change.accepted_count(),
+            change.accepted_critical,
+            change.accepted_warning,
+            change.accepted_info
+        ),
+        format!(
+            "- 移除 {} 条（Critical {} / Warning {} / Info {}）",
+            change.removed_count(),
+            change.removed_critical,
+            change.removed_warning,
+            change.removed_info
+        ),
+    ];
+    if change.accepted_critical > 0 {
+        lines.push(String::new());
+        lines.push(format!(
+            "> ⚠ 本 PR 将 {} 条 Critical 纳入基线，请评审确认这是有意接受。",
+            change.accepted_critical
+        ));
+    }
+    lines.push(String::new());
+    if change.is_empty() {
+        lines.push("两份基线没有 id 级变化。".to_owned());
+    } else {
+        push_baseline_table(&mut lines, "### ✅ 接受（新增到基线）", &change.accepted);
+        push_baseline_table(&mut lines, "### 🗑 移除（不再保留在基线）", &change.removed);
+    }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    text
+}
+
+fn baseline_origin_note(baseline: &Baseline) -> String {
+    let mut parts = Vec::new();
+    if let Some(commit) = &baseline.commit {
+        let short: String = commit.chars().take(7).collect();
+        parts.push(format!("commit `{short}`"));
+    }
+    if let Some(branch) = &baseline.branch {
+        parts.push(format!("分支 `{branch}`"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("（{}）", parts.join(" · "))
+    }
+}
+
+fn push_baseline_table(lines: &mut Vec<String>, title: &str, items: &[BaselineFinding]) {
+    lines.push(format!("{title}：{} 条", items.len()));
+    lines.push(String::new());
+    if items.is_empty() {
+        lines.push("无。".to_owned());
+        lines.push(String::new());
+        return;
+    }
+    lines.push("| 严重度 | 问题 |".to_owned());
+    lines.push("|---|---|".to_owned());
+    for f in items {
+        lines.push(format!(
+            "| {} {} | `{}` {} |",
+            severity_icon(f.severity),
+            severity_lower(f.severity),
+            md_cell(&f.id),
+            md_cell(&f.title)
+        ));
+    }
+    lines.push(String::new());
+}
+
+fn severity_icon(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Critical => "🔴",
+        Severity::Warning => "🟠",
+        Severity::Info => "🔵",
+    }
+}
+
+fn md_cell(text: &str) -> String {
+    text.replace('|', "\\|")
+        .replace(['\r', '\n'], " ")
+        .replace('`', "'")
+}
+
 fn usage() -> ExitCode {
     eprintln!("用法: rb scan <path> [选项]");
     eprintln!("      rb scan-url <url> [选项]");
     eprintln!("      rb ignore <path>");
     eprintln!("      rb plugin <file.wasm>");
+    eprintln!("      rb baseline diff --base <base.json> --head <head.json> [--json|--markdown]");
     eprintln!();
     eprintln!("选项:");
     eprintln!("  --ci              CI 模式：简洁输出，Critical 存在时退出码 2");
@@ -921,6 +1222,10 @@ fn usage() -> ExitCode {
     eprintln!("退出码（rb plugin）:");
     eprintln!("  0  插件校验通过");
     eprintln!("  1  WASM / 元数据 / ABI 校验失败");
+    eprintln!();
+    eprintln!("退出码（rb baseline diff）:");
+    eprintln!("  0  比较成功（无变更也返回 0）");
+    eprintln!("  1  参数 / 基线读取 / 解析失败");
     ExitCode::from(1)
 }
 
@@ -984,6 +1289,8 @@ mod tests {
             schema_version: BASELINE_SCHEMA_VERSION.into(),
             created_at: 1,
             repo_path: "/tmp/demo".into(),
+            commit: Some("base-sha".into()),
+            branch: Some("main".into()),
             total_score: Some(85),
             findings: vec![BaselineFinding {
                 id: "old.critical".into(),
@@ -1031,6 +1338,8 @@ mod tests {
             schema_version: BASELINE_SCHEMA_VERSION.into(),
             created_at: 1,
             repo_path: "/tmp/demo".into(),
+            commit: Some("base-sha".into()),
+            branch: Some("main".into()),
             total_score: Some(85),
             findings: vec![
                 BaselineFinding {
@@ -1060,6 +1369,139 @@ mod tests {
         assert_eq!(base["new"][0]["id"], "new.warning");
         assert_eq!(base["resolved"][0]["id"], "resolved.info");
         assert_eq!(base["existing"][0]["id"], "old.critical");
+    }
+
+    fn baseline_for_diff(findings: Vec<BaselineFinding>, commit: &str) -> Baseline {
+        Baseline {
+            schema_version: BASELINE_SCHEMA_VERSION.into(),
+            created_at: 1,
+            repo_path: "/tmp/demo".into(),
+            commit: Some(commit.into()),
+            branch: Some("main".into()),
+            total_score: Some(80),
+            findings,
+        }
+    }
+
+    /// `rb baseline diff` 的 JSON / Markdown 输出：接受 / 移除计数与表格转义。
+    #[test]
+    fn 基线diff_JSON与Markdown输出() {
+        let base = baseline_for_diff(
+            vec![
+                BaselineFinding {
+                    id: "keep.id".into(),
+                    severity: Severity::Warning,
+                    category: Some(Category::Structure),
+                    title: "既有".into(),
+                },
+                BaselineFinding {
+                    id: "removed.id".into(),
+                    severity: Severity::Warning,
+                    category: Some(Category::Structure),
+                    title: "已整改".into(),
+                },
+            ],
+            "base-sha-1234567",
+        );
+        let head = baseline_for_diff(
+            vec![
+                BaselineFinding {
+                    id: "keep.id".into(),
+                    severity: Severity::Warning,
+                    category: Some(Category::Structure),
+                    title: "既有".into(),
+                },
+                BaselineFinding {
+                    id: "accepted|id".into(),
+                    severity: Severity::Critical,
+                    category: Some(Category::Security),
+                    title: "接受 | 换行\n标题".into(),
+                },
+            ],
+            "head-sha-7654321",
+        );
+        let change = base.diff_baseline(&head);
+        let json = baseline_change_json(
+            &base,
+            &head,
+            Path::new("base.json"),
+            Path::new("head.json"),
+            &change,
+        );
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["schemaVersion"], "1");
+        assert_eq!(value["base"]["findingCount"], 2);
+        assert_eq!(value["base"]["commit"], "base-sha-1234567");
+        assert_eq!(value["head"]["branch"], "main");
+        assert_eq!(value["acceptedCount"], 1);
+        assert_eq!(value["removedCount"], 1);
+        assert_eq!(value["acceptedCriticalCount"], 1);
+        assert_eq!(value["removedWarningCount"], 1);
+        assert_eq!(value["accepted"][0]["id"], "accepted|id");
+        assert_eq!(value["removed"][0]["id"], "removed.id");
+
+        let markdown = baseline_change_markdown(&base, &head, &change);
+        assert!(markdown.contains("## 🔄 仓衡基线变更"), "{markdown}");
+        assert!(markdown.contains("接受 1 条（Critical 1"), "{markdown}");
+        assert!(markdown.contains("移除 1 条"), "{markdown}");
+        assert!(
+            markdown.contains("### ✅ 接受（新增到基线）：1 条"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("### 🗑 移除（不再保留在基线）：1 条"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("本 PR 将 1 条 Critical 纳入基线"),
+            "{markdown}"
+        );
+        assert!(markdown.contains("commit `base-sh`"), "{markdown}");
+        // 表格单元格转义：竖线 / 换行 / 反引号不得破坏 Markdown 结构。
+        assert!(markdown.contains("accepted\\|id"), "{markdown}");
+        assert!(markdown.contains("接受 \\| 换行 标题"), "{markdown}");
+        assert!(!markdown.contains("接受 | 换行\n标题"), "{markdown}");
+    }
+
+    /// `rb baseline diff` 参数解析：必填项、互斥输出与未知选项。
+    #[test]
+    fn 基线diff_参数解析() {
+        let ok = parse_baseline_diff_args(&[
+            "--base".into(),
+            "base.json".into(),
+            "--head".into(),
+            "head.json".into(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert_eq!(ok.base, PathBuf::from("base.json"));
+        assert_eq!(ok.head, PathBuf::from("head.json"));
+        assert!(ok.json);
+        assert!(!ok.markdown);
+
+        assert!(
+            parse_baseline_diff_args(&["--base".into(), "b.json".into()])
+                .unwrap_err()
+                .contains("--head")
+        );
+        assert!(
+            parse_baseline_diff_args(&["--head".into(), "h.json".into()])
+                .unwrap_err()
+                .contains("--base")
+        );
+        assert!(parse_baseline_diff_args(&[
+            "--base".into(),
+            "b.json".into(),
+            "--head".into(),
+            "h.json".into(),
+            "--json".into(),
+            "--markdown".into(),
+        ])
+        .unwrap_err()
+        .contains("不能同时"));
+        assert!(parse_baseline_diff_args(&["--unknown".into()])
+            .unwrap_err()
+            .contains("未知选项"));
     }
 
     /// 最小 git 仓库夹具：初始化并提交一个文件。
@@ -1170,6 +1612,8 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.id == "big-files.history:big.bin"));
+        assert!(saved.commit.is_some(), "基线应记录 HEAD 提交");
+        assert!(saved.branch.is_some(), "基线应记录当前分支");
 
         // 4) 同一 Critical 已在基线中：带基线不再失败。
         let passed =

@@ -19,6 +19,10 @@ inputs:
     description: 'Report as Code 基线文件路径（如 .repobalance/baseline.json，相对工作区；需 CLI v0.6.0+）。提供后仅新增 Critical 导致任务失败，并输出新增 / 已消除 / 既有计数；留空保持任一 Critical 失败口径'
     required: false
     default: ''
+  baseline-base:
+    description: '可选：目标分支的基线文件路径（供 PR 基线变更评审对比）。留空时在 pull_request 事件下自动从目标分支 base SHA 读取与 baseline 同路径的文件；首次引入基线或读取失败会跳过基线变更对比'
+    required: false
+    default: ''
   cli-version:
     description: 'rb CLI 的来源 Release tag（latest 或 v0.5.0 这样的具体 tag）'
     required: false
@@ -59,6 +63,18 @@ outputs:
   existing-count:
     description: '既有结论数（相对 baseline；未启用时为 0）'
     value: ${{ steps.scan.outputs.existing_count }}
+  baseline-changed:
+    description: '本 PR 是否修改了基线（true / false；仅在 PR、启用 baseline 且可对比时计算，否则为空）'
+    value: ${{ steps.baseline-diff.outputs.changed }}
+  baseline-accepted-count:
+    description: '本 PR 基线接受的结论数（head 基线相对目标分支新增；仅在 PR 启用 baseline 且可对比时输出，否则为空）'
+    value: ${{ steps.baseline-diff.outputs.accepted_count }}
+  baseline-removed-count:
+    description: '本 PR 基线移除的结论数（目标分支基线相对 head 去掉；仅在 PR 启用 baseline 且可对比时输出，否则为空）'
+    value: ${{ steps.baseline-diff.outputs.removed_count }}
+  baseline-accepted-critical-count:
+    description: '本 PR 基线接受的 Critical 数（评审重点；仅在 PR 启用 baseline 且可对比时输出，否则为空）'
+    value: ${{ steps.baseline-diff.outputs.accepted_critical_count }}
   conclusion:
     description: 'pass 或 critical（启用 baseline 时按新增 Critical 判定，否则按任一 Critical 判定）'
     value: ${{ steps.scan.outputs.conclusion }}
@@ -183,6 +199,94 @@ runs:
           fi
         fi
 
+    # PR 评审闭环：对比目标分支基线与本 PR 基线，展示本 PR 把哪些结论接受 / 移出基线。
+    # 仅在提供 baseline 的 pull_request 事件执行；即使体检因新增 Critical 失败也运行，
+    # 让评审者同时看到扫描结果与基线变更。
+    - name: 基线变更对比（PR 评审）
+      id: baseline-diff
+      if: ${{ always() && inputs.baseline != '' && github.event_name == 'pull_request' }}
+      shell: bash
+      env:
+        RB_BIN: ${{ steps.setup.outputs.bin }}
+        RB_BASELINE: ${{ inputs.baseline }}
+        RB_BASELINE_BASE: ${{ inputs.baseline-base }}
+        RB_BASE_REF: ${{ github.base_ref }}
+        RB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: |
+        set -euo pipefail
+        accepted=0
+        removed=0
+        accepted_critical=0
+        changed=false
+        emit_outputs() {
+          {
+            echo "accepted_count=$accepted"
+            echo "removed_count=$removed"
+            echo "accepted_critical_count=$accepted_critical"
+            echo "changed=$changed"
+          } >> "$GITHUB_OUTPUT"
+        }
+        trap emit_outputs EXIT
+        rm -f baseline-diff.json
+        if [[ ! -x "$RB_BIN" ]]; then
+          exit 0
+        fi
+        baseline="${RB_BASELINE#./}"
+        if [[ ! -f "$baseline" ]]; then
+          echo "::warning::基线文件 $RB_BASELINE 不存在，跳过基线变更对比"
+          exit 0
+        fi
+        base=""
+        if [[ -n "$RB_BASELINE_BASE" ]]; then
+          base="$RB_BASELINE_BASE"
+          if [[ ! -f "$base" ]]; then
+            echo "::warning::baseline-base 指定的文件不存在: $base，跳过基线变更对比"
+            exit 0
+          fi
+        elif [[ -n "$RB_BASE_REF" || -n "$RB_BASE_SHA" ]]; then
+          ref="${RB_BASE_REF:-$RB_BASE_SHA}"
+          base="$RUNNER_TEMP/repobalance-base-baseline.json"
+          if git fetch --depth=1 origin "$ref" >/dev/null 2>&1 \
+            && git show "FETCH_HEAD:$baseline" > "$base" 2>/dev/null; then
+            :
+          else
+            rm -f "$base"
+            echo "::notice::目标分支没有可读取的 $baseline（首次引入基线或读取失败），跳过基线变更对比"
+            exit 0
+          fi
+        else
+          exit 0
+        fi
+        help_text="$("$RB_BIN" --help 2>&1 || true)"
+        if [[ "$help_text" != *"rb baseline diff"* ]]; then
+          echo "::warning::当前 CLI 不支持 rb baseline diff，跳过基线变更对比；请升级 cli-version"
+          exit 0
+        fi
+        if ! "$RB_BIN" baseline diff --base "$base" --head "$baseline" --json > baseline-diff.json; then
+          rm -f baseline-diff.json
+          echo "::warning::基线变更对比失败（基线文件无效？），跳过"
+          exit 0
+        fi
+        while IFS= read -r line; do
+          case "$line" in
+            accepted=*) accepted="${line#*=}" ;;
+            removed=*) removed="${line#*=}" ;;
+            accepted_critical=*) accepted_critical="${line#*=}" ;;
+            changed=*) changed="${line#*=}" ;;
+          esac
+        done < <(python3 -c '
+        import json, sys
+        data = json.load(open(sys.argv[1], encoding="utf-8"))
+        accepted = int(data.get("acceptedCount", 0))
+        removed = int(data.get("removedCount", 0))
+        critical = int(data.get("acceptedCriticalCount", 0))
+        changed = "true" if accepted or removed else "false"
+        print("accepted=" + str(accepted))
+        print("removed=" + str(removed))
+        print("accepted_critical=" + str(critical))
+        print("changed=" + changed)
+        ' baseline-diff.json)
+
     - name: 上传 JSON 报告
       if: ${{ always() && inputs.report-artifact != '' }}
       uses: actions/upload-artifact@v4
@@ -201,5 +305,6 @@ runs:
         RB_REPO: ${{ github.repository }}
         RB_PR_NUMBER: ${{ github.event.pull_request.number }}
         RB_REPORT: repobalance-report.json
+        RB_BASELINE_DIFF: baseline-diff.json
         RB_SCRIPT: ${{ github.action_path }}/scripts/action-comment.py
       run: python3 "$RB_SCRIPT"

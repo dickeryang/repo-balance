@@ -149,6 +149,111 @@ class ActionCommentTest(unittest.TestCase):
             if line.startswith("| ") and line != "| 严重度 | 问题 |":
                 self.assertEqual(line.count(" | "), 1, line)
 
+    def test_基线变更评审分组与Critical警告(self) -> None:
+        report = {
+            "totalScore": 85,
+            "critical": 1,
+            "warning": 0,
+            "info": 0,
+            "findings": [],
+            "baseline": {
+                "newCount": 0,
+                "resolvedCount": 0,
+                "existingCount": 1,
+                "newCriticalCount": 0,
+                "new": [],
+                "resolved": [],
+                "existing": [
+                    {"id": "accepted.critical", "severity": "critical", "title": "既有 Critical"}
+                ],
+            },
+        }
+        diff = {
+            "schemaVersion": "1",
+            "acceptedCount": 2,
+            "removedCount": 1,
+            "acceptedCriticalCount": 1,
+            "accepted": [
+                {"id": "accepted.critical", "severity": "critical", "title": "接受 Critical"},
+                {"id": "accepted.warning", "severity": "warning", "title": "接受 Warning"},
+            ],
+            "removed": [
+                {"id": "removed.warning", "severity": "warning", "title": "已整改"}
+            ],
+        }
+
+        body = action_comment.format_comment(report, diff)
+
+        self.assertIn("### 🔄 基线变更（本 PR 评审）", body)
+        self.assertIn("✅ 接受 2 条（其中 Critical 1）", body)
+        self.assertIn("🗑 移除 1 条", body)
+        self.assertIn("⚠ 本 PR 将 1 条 Critical 纳入基线，请评审确认这是有意接受。", body)
+        self.assertIn("#### ✅ 接受的基线结论（2）", body)
+        self.assertIn("#### 🗑 移除的基线结论（1）", body)
+        self.assertIn("`accepted.critical`", body)
+        self.assertIn("`removed.warning`", body)
+        # 基线变更位于扫描结论分组之前，评审者先看到本 PR 接受了什么。
+        self.assertLess(body.index("### 🔄 基线变更"), body.index("### 🆕 新增结论"))
+
+    def test_基线变更无变化与缺明细说明(self) -> None:
+        report = {
+            "totalScore": 90,
+            "critical": 0,
+            "warning": 0,
+            "info": 0,
+            "findings": [],
+            "baseline": None,
+        }
+        no_change = action_comment.format_comment(
+            report,
+            {"acceptedCount": 0, "removedCount": 0, "acceptedCriticalCount": 0},
+        )
+        self.assertIn("本 PR 的基线文件没有 id 级变化。", no_change)
+        self.assertNotIn("纳入基线，请评审确认", no_change)
+
+        missing_detail = action_comment.format_comment(
+            report,
+            {"acceptedCount": 1, "removedCount": 2, "acceptedCriticalCount": 0},
+        )
+        self.assertIn("没有接受结论明细（仅提供计数）。", missing_detail)
+        self.assertIn("没有移除结论明细（仅提供计数）。", missing_detail)
+
+    def test_基线变更表格转义注入字符(self) -> None:
+        report = {
+            "totalScore": 80,
+            "critical": 0,
+            "warning": 0,
+            "info": 0,
+            "findings": [],
+            "baseline": None,
+        }
+        diff = {
+            "acceptedCount": 1,
+            "removedCount": 1,
+            "acceptedCriticalCount": 0,
+            "accepted": [
+                {
+                    "id": "bad|id`a\n| 🔴 critical | x |",
+                    "severity": "warning",
+                    "title": "标题 | 换行\n注入",
+                }
+            ],
+            "removed": [
+                {"id": "old|id`b", "severity": "info", "title": "旧 | 标题"}
+            ],
+        }
+
+        body = action_comment.format_comment(report, diff)
+
+        self.assertNotIn("bad|id", body)
+        self.assertNotIn("标题 | 换行", body)
+        self.assertIn("`bad\\|id'a \\| 🔴 critical \\| x \\|`", body)
+        self.assertIn("标题 \\| 换行 注入", body)
+        self.assertIn("`old\\|id'b` 旧 \\| 标题", body)
+        for line in body.splitlines():
+            if line.startswith("| ") and line != "| 严重度 | 问题 |":
+                self.assertEqual(line.count(" | "), 1, line)
+
     def test_超长正文按行边界截断(self) -> None:
         full = "line-one\nline-two\nline-three\n"
         self.assertEqual(action_comment.truncate_body(full, 100), full)
