@@ -307,44 +307,47 @@ Dimensions with no registered checker score `None` (shown as **N/A**) instead of
 
 > The full roadmap (current state, phase goals, acceptance criteria) lives in [`docs/roadmap.md`](docs/roadmap.md) (Chinese).
 > The list below is a summary only; unimplemented features are never marked as done — documentation never runs ahead of the code.
+> Capabilities shipped in past versions are archived under "Version History" below; per-change records live in [`CHANGELOG.md`](CHANGELOG.md).
 
-### Shipped in the current version
+### Next version: v0.6.0 (planned)
 
-- [x] **All six checkers live** — large files (structure), secrets (security), zombie branches (branches), commit habits (history), dependency health (deps), merge-conflict leftovers (structure): every dimension produces real findings
-- [x] **Merge-conflict leftovers checker** — detects leftover `<<<<<<<` / `=======` / `>>>>>>>` markers in both the worktree and commit history; three false-positive guards (a full marker triple is required, a stop-word allowlist for doc examples, shared ignore rules), and history findings say "usually no action needed" rather than pushing a history rewrite
-- [x] **Secrets checker** — private-key headers / AWS access key / GitHub & GitLab tokens / `.env` assignments / high-entropy secrets, dual-channel (regex + Shannon entropy), evidence masked at construction, stop-word allowlist for sample values
-- [x] **Zombie branches checker** — merged but undeleted, inactive beyond N days (90 default, configurable), no upstream tracking
-- [x] **Commit habits checker** — oversized commits (>50 files Warning / >200 Critical), low-quality message ratio, late-night ratio (per commit timezone)
-- [x] **Dependency health checker** — missing / uncommitted / deleted lockfiles, mixed package managers, plus known-vulnerability findings once an offline advisory index is present (parses 8 manifest/lockfile kinds with cross-ecosystem version matching; falls back to structural checks with no index)
-- [x] **Scoring fix** — dimensions without a checker show N/A instead of 100; the total score averages covered dimensions only
-- [x] **Report export** — JSON / Markdown / HTML (self-contained, inline SVG radar chart) / PDF (typeset by typst with system CJK fonts); files not text-scanned due to size limits, binary detection or read errors are counted and disclosed in the UI and all four export formats
-- [x] **Scan history** — persisted in `scan-history.json` under the app data directory (legacy localStorage data is migrated automatically); compare two scans (new / resolved findings); import / export as a JSON backup
-- [x] **Ignore rules** — `.repobalance-ignore` with negated rules (`!pattern`); built-in defaults for build output (`target/`, `node_modules/`, …) that can be negated
-- [x] **Ignore rules editor (settings page)** — pick a repository and read / edit its root `.repobalance-ignore` in place; "Dry run" evaluates the unsaved text in memory (built-in defaults + your rules, exactly as the scan does) and reports how many files would be ignored, their share, total size and path samples, while flagging rules that would silently do nothing (empty pattern / backslash / duplicate); saving is atomic, and `rb ignore <path>` validates read-only with the same semantics (syntax and semantics: `docs/ignore-rules.md`, Chinese)
-- [x] **CI integration** — GitHub Actions pipeline running the checkup in CLI mode and uploading the report
-- [x] **i18n** — Chinese / English UI toggle
-- [x] **Large-repo throttle** — limit history traversal to the newest N commits / last N days (CLI `--max-commits` / `--since-days`, GUI "History Scope"); limited scans are labelled in the CLI, report page and exports
-- [x] **Scan scale estimate** — the connect view shows commits / files / size and an estimated duration (object count and duration are extrapolated from a sample); large repos get a suggested limit that can be applied in one click
-- [x] **Custom rules** — define team-specific checks in JSON (regex + path glob + severity + category + advice) and turn your own conventions into reproducible findings; managed via GUI forms with JSON import / export, and `--rules FILE` on the CLI; regex matching is linear-time, matched samples are masked, and each rule is capped at 50 file findings with an honest truncation notice (format: [`docs/custom-rules.md`](docs/custom-rules.md), Chinese)
-- [x] **WASM checker plugins** — third-party checkers run in a wasmi sandbox with **zero host imports** (no filesystem / network / environment access) and are bounded by 50M fuel, 64 MiB memory, 8 MiB output and 1,000 findings per call; ABI v1 exchanges JSON via `rb_alloc` / `rb_meta` / `rb_check`, and plugin findings are namespaced as `plugin.<id>.`; the CLI offers `--plugin FILE` plus `rb plugin FILE` validation, while the settings page can import / list / remove plugins (stored in the local app data directory, never written into the checked repository); a plugin that fails to load blocks the scan with an explicit error (ABI and formats: [`docs/plugins.md`](docs/plugins.md), Chinese)
-- [x] **Remote repository checkup** — shallow-clone a URL into a temp directory (`TempDir` RAII cleans up automatically) and reuse the local pipeline; the report path is the URL. CLI `rb scan-url <url> [--depth N]`, plus a remote-URL entry on the connect view. HTTPS URLs work out of the box; `git@host:` relies on the `insteadOf` rewrite in your git config, and `ssh://` is not enabled (it reports back with a "use HTTPS instead" hint)
-- [x] **Health trend analysis** — the history view charts "total + five dimensions" over time per repository (inline SVG, no chart dependency); N/A dimensions break the line instead of being interpolated, legend chips toggle curves, and per-point tooltips show time and value
-- [x] **Bulk multi-repository checkup** — select several folders at once to build a sequential queue where one failing repository never aborts the batch; the dashboard shows batch progress plus per-repo score / findings / criticals / duration ranked by score, averages count finished repositories only, and finished runs are written to history and can jump straight back into their report
-- [x] **Frontend unit tests** — Vitest covers the store's config persistence / history merge and migration / score semantics / trend aggregation / batch scheduling state machine / cancel & reset races, plus the ignore-rules editor's pure helpers and the update state machine (58 cases), and runs as part of the CI quality gate
-- [x] **Dedicated settings page** — checker toggles / thresholds / history scope / custom rules / the ignore-rules editor moved out of the connect view into a settings page (top-bar "Settings"), leaving connect with "pick repo → scale estimate → start scan"; settings are global and stored locally
-- [x] **Offline advisory DB management** — import a JSONL index from the settings page and see its status (entries / updated / size); validation runs before writing, so a corrupt or empty index never overwrites a working one; purely local, no network access
-- [x] **In-app updates** — the settings page checks GitHub Releases on demand, shows release notes and download progress, and restarts after installing; installers are verified with a minisign signature. **No background polling** — offline by default, a request happens only when you click the button or explicitly enable "check on startup" (see [`docs/distribution.md`](docs/distribution.md))
-- [x] **Distribution manifests & release notes** — `scripts/gen-packaging-manifests.sh` turns the real release asset checksums into Homebrew Cask / Scoop / WinGet manifests that the release workflow attaches to the release; release bodies are extracted from CHANGELOG by `scripts/release-notes.sh`, so release notes and the changelog cannot drift apart
+> Full scope, acceptance criteria and risks live in the "下一版本 v0.6.0 规划" section of [`docs/roadmap.md`](docs/roadmap.md) (Chinese).
 
-### Next (v0.2 ~ v0.3)
+**Done, shipping with v0.6.0:**
 
-- [x] **PDF export** — a PDF button on the report export row; typst 0.13 (Apache-2.0) typesets an A4 report (five-dimension scores + a native-polygon radar chart + all findings, evidence stays masked) using system CJK fonts (bundled with the OS, never fetched from the network); when none is found the error lists per-OS install hints
+- [x] **WASM checker plugins (sandbox ABI v1)** — third-party checkers run in a wasmi sandbox with **zero host imports** (no filesystem / network / environment access) and are bounded by 50M fuel, 64 MiB memory, 8 MiB output and 1,000 findings per call; ABI v1 exchanges JSON via `rb_alloc` / `rb_meta` / `rb_check`, and plugin findings are namespaced as `plugin.<id>.`; the CLI offers `--plugin FILE` plus `rb plugin FILE` validation, while the settings page can import / list / remove plugins (stored in the local app data directory, never written into the checked repository); see [`docs/plugins.md`](docs/plugins.md)
+- [x] **Post-v0.5.0 fixes (merged on master)** — generation CAS for `cancel_scan`, disclosure of skipped content (`contentSkipped`), PDF radar label overflow fix, release-workflow build of three-platform CLI binaries, `shlex` parsing for `action.yml` args, and related documentation consistency fixes (details in CHANGELOG "未发布")
 
-### Mid / long term (v0.5 → v1.0)
+**Still to do in this version:**
 
-- [ ] **Bundled advisory DB** — the settings page can import a JSONL index and show its status, but the index is not bundled with the installer and is never auto-updated over the network (it is still generated by `scripts/build-vuln-index.sh`, so a checkup never becomes a network query)
-- [x] **Official GitHub Action** — one line (`uses: dickeryang/repo-balance@v0`) wires a checkup into any repo's CI: the prebuilt CLI from Releases scans locally (no code upload), Critical findings fail the job, and the report can be posted as an in-place PR comment; `total-score` / `critical-count` outputs support custom gates (see [`docs/ci-integration.md`](docs/ci-integration.md))
-- [ ] **Team report collaboration** — Report as Code, closing remediation items through PR review
+- [ ] **Plugin ecosystem wrap-up** — add a minimal example plugin with build / validation regression; per-plugin enable / disable in settings (disabled plugins are not loaded and do not count toward dimension coverage); ABI v1 is frozen, no ABI v2 or online plugin marketplace
+- [ ] **Bundled advisory DB** — the release pipeline builds an offline baseline index shipped with the installer and CLI artifacts, usable out of the box and still replaceable by importing a newer index; still zero network at runtime
+- [ ] **Report as Code baseline (MVP)** — report JSON gains `schemaVersion`; `--save-baseline` / `--baseline` diff findings by finding id into new / resolved / existing, CI fails only on new Critical findings, and the GitHub Action PR comment groups new / resolved; cloud sharing is out of scope
+- [ ] **CI integration follow-ups** — GitLab CI template and pre-commit hook examples
+
+### Mid / long term (v0.6 → v1.0)
+
+- [ ] **Team report collaboration follow-ups** — the in-repo baseline loop of Report as Code lands in v0.6.0; closing remediation items through PR review and optional encrypted sharing links come later, local-first by default
+- [ ] **rb-core cross-language embedding** — expose a C ABI / wasm package so IDEs and DevOps platforms can embed the check engine
+- [ ] **Repository benchmark scores** — opt-in anonymized benchmark dataset, explicitly separated from the local-first positioning
+
+## Version History
+
+> Full per-change records and review rounds live in [`CHANGELOG.md`](CHANGELOG.md); roadmap acceptance records live in [`docs/roadmap.md`](docs/roadmap.md).
+
+### v0.5.0 (2026-11-21)
+
+- **Checkers & scoring** — all six built-in checkers live (large files / secrets / zombie branches / commit habits / dependency health / merge-conflict leftovers) with real findings in every dimension; scoring fixed so uncovered dimensions show N/A and the total averages covered dimensions only; custom-rules checker (JSON rules + GUI form + CLI `--rules`)
+- **Reports & exports** — consistent JSON / Markdown / HTML / PDF exports with masked evidence; PDF typeset with typst and system CJK fonts (with per-OS install hints when missing); files not text-scanned are disclosed in the report page and all exports
+- **History & trends** — scan history persisted to `scan-history.json` (legacy localStorage migrated automatically), JSON import / export backup, two-scan diff, and health trend chart (N/A dimensions break the line)
+- **Batch & remote** — multi-repository batch checkup with comparison dashboard; remote repository checkup by shallow-cloning a URL (HTTPS works out of the box)
+- **Dependencies & ignore rules** — offline OSV advisory matching (8 manifest/lockfile kinds, cross-ecosystem versions), settings-page advisory DB management; ignore-rules editor (dry run / lint / atomic save) and CLI `rb ignore`
+- **Desktop experience** — dedicated settings page, in-app updates (minisign verification, offline by default), zh/en UI, large-repo history scope throttle, scan scale estimate
+- **CI & engineering** — official GitHub Action (prebuilt CLI local scan + in-place PR comment), packaging manifests and release-notes automation, one-shot version bump script, frontend Vitest suite, quality gates and supply-chain audit
+
+### v0.1.0 (2026-10-06)
+
+First usable release: Tauri 2 + Vue 3 desktop shell, checker framework contract, large-files checker, scan progress and cancellation, JSON / Markdown / HTML export, localStorage scan history and diff, ignore rules, light / dark themes and zh/en UI, CLI `rb scan`, and initial CI / cross-platform packaging pipelines.
 
 ## Contributing
 
