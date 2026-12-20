@@ -1,0 +1,29 @@
+crates/rb-core/Cargo.toml
+  s_337480b8f74581::t_7f4ba2d7cd3252 10-15
+Cargo.toml
+  s_337480b8f74581::t_7f4ba2d7cd3252 20-22
+crates/rb-app/Cargo.toml
+  s_337480b8f74581::t_7f4ba2d7cd3252 15-16
+.github/workflows/build-desktop.yml
+  s_337480b8f74581::t_7f4ba2d7cd3252 69-71,215-216
+CHANGELOG.md
+  s_337480b8f74581::t_8524ca55bfa041 53
+Cargo.lock
+  s_337480b8f74581::t_ad6a8e458776e8 3028-3036,3045
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1a4aa2a197dec55822559eee4e0c41f99c1fee26",
+  "prompts": {},
+  "sessions": {
+    "s_337480b8f74581": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d6e6795c6ffetYARp6fMd3Kowq",
+        "model": "deepseek-v4.1-flash-free"
+      },
+      "human_author": "dickeryang <dickeryang@foxmail.com>"
+    }
+  }
+}
