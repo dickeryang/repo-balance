@@ -15,9 +15,9 @@
     "@tauri-apps/api": "^2.0.0",
     "@tauri-apps/plugin-process": "^2.4.0",
     "@tauri-apps/plugin-updater": "^2.14.1",
-    "element-plus": "^2.14.9",
+    "element-plus": "^2.14.10",
     "pinia": "^2.1.0",
-    "vue": "^3.5.47"
+    "vue": "^3.5.48"
   },
   "devDependencies": {
     "@typescript-eslint/eslint-plugin": "^6.0.0",
